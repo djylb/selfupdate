@@ -85,23 +85,23 @@ func helperRun(args []string) error {
 	case "version":
 	case "commit":
 		if out.Status == StatusPending {
-			if err := j.Commit(bg); err != nil {
+			if err = j.Commit(bg); err != nil {
 				return err
 			}
 			report += " committed"
 		}
 	case "report":
 		if out.Status == StatusPending {
-			if err := j.Commit(bg); err != nil {
+			if err = j.Commit(bg); err != nil {
 				return err
 			}
 			report += " committed"
 		}
 		return os.WriteFile(args[1], []byte(report), 0o644)
 	case "update", "update-relaunch":
-		pub, err := ParsePublicKey(args[2])
-		if err != nil {
-			return err
+		pub, perr := ParsePublicKey(args[2])
+		if perr != nil {
+			return perr
 		}
 		u := &Updater{
 			Sources: []Source{&HTTPSource{URL: args[1]}},
@@ -111,9 +111,9 @@ func helperRun(args []string) error {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		plan, err := u.Update(ctx)
-		if err != nil {
-			return err
+		plan, uerr := u.Update(ctx)
+		if uerr != nil {
+			return uerr
 		}
 		if plan.Candidate == nil {
 			return errors.New("nothing to apply")
@@ -154,7 +154,7 @@ func TestSelfReplaceIntegration(t *testing.T) {
 	}
 	dir := t.TempDir()
 	app := filepath.Join(dir, name)
-	if err := os.WriteFile(app, build("1.0.0"), 0o755); err != nil {
+	if err = os.WriteFile(app, build("1.0.0"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	srv := newFileServer(t)
@@ -184,9 +184,9 @@ func TestSelfReplaceIntegration(t *testing.T) {
 		cmd.Env = append(os.Environ(), helperEnv+"=1")
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
-		out, err := cmd.Output()
-		if err != nil {
-			t.Fatalf("%v: %v\n%s", args, err, stderr.String())
+		out, oerr := cmd.Output()
+		if oerr != nil {
+			t.Fatalf("%v: %v\n%s", args, oerr, stderr.String())
 		}
 		return strings.TrimSpace(string(out))
 	}
@@ -212,10 +212,10 @@ func TestSelfReplaceIntegration(t *testing.T) {
 	}
 	// An older release is refused.
 	publish("1.5.0", FormatRaw)
-	older := exec.Command(app, "update", manifestURL, pub)
+	older := exec.CommandContext(t.Context(), app, "update", manifestURL, pub)
 	older.Env = append(os.Environ(), helperEnv+"=1")
-	if out, err := older.CombinedOutput(); err == nil || !strings.Contains(string(out), "nothing to apply") {
-		t.Fatalf("older release: %v %s", err, out)
+	if out, oerr := older.CombinedOutput(); oerr == nil || !strings.Contains(string(out), "nothing to apply") {
+		t.Fatalf("older release: %v %s", oerr, out)
 	}
 	// 3.0.0 (a raw binary) never confirms: its second start rolls back.
 	publish("3.0.0", FormatRaw)
@@ -229,10 +229,10 @@ func TestSelfReplaceIntegration(t *testing.T) {
 	// Update and relaunch into the new version.
 	publish("4.0.0", FormatRaw)
 	reportFile := filepath.Join(t.TempDir(), "report")
-	cmd := exec.Command(app, "update-relaunch", manifestURL, pub, reportFile)
+	cmd := exec.CommandContext(t.Context(), app, "update-relaunch", manifestURL, pub, reportFile)
 	cmd.Env = append(os.Environ(), helperEnv+"=1")
 	cmd.Stdout, cmd.Stderr = io.Discard, os.Stderr
-	if err := cmd.Run(); err != nil {
+	if err = cmd.Run(); err != nil {
 		t.Fatal(err)
 	}
 	var report []byte

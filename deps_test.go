@@ -18,7 +18,7 @@ func TestPackageDependencies(t *testing.T) {
 	if err != nil {
 		t.Skip("no go command")
 	}
-	if gomod, err := exec.Command(goCmd, "env", "GOMOD").Output(); err != nil || !strings.HasSuffix(strings.TrimSpace(string(gomod)), "go.mod") {
+	if gomod, gerr := exec.CommandContext(t.Context(), goCmd, "env", "GOMOD").Output(); gerr != nil || !strings.HasSuffix(strings.TrimSpace(string(gomod)), "go.mod") {
 		t.Skip("not run from the module source")
 	}
 	const module = "github.com/djylb/selfupdate"
@@ -28,7 +28,7 @@ func TestPackageDependencies(t *testing.T) {
 		leakcheck:                  nil,
 		module + "/cmd/selfupdate": {module},
 	}
-	listed, err := exec.Command(goCmd, "list", module+"/...").Output()
+	listed, err := exec.CommandContext(t.Context(), goCmd, "list", module+"/...").Output()
 	if err != nil {
 		t.Fatalf("go list: %v", err)
 	}
@@ -38,7 +38,7 @@ func TestPackageDependencies(t *testing.T) {
 		}
 	}
 	for pkg, internal := range allowed {
-		out, err := exec.Command(goCmd, "list", "-deps", "-test", "-f", "{{.ImportPath}} {{.Standard}}", pkg).Output()
+		out, err := exec.CommandContext(t.Context(), goCmd, "list", "-deps", "-test", "-f", "{{.ImportPath}} {{.Standard}}", pkg).Output()
 		if err != nil {
 			t.Fatalf("go list %s: %v", pkg, err)
 		}

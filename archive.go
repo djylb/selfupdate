@@ -156,7 +156,7 @@ type Member struct {
 // input reads the artifact for extraction, checking ctx and reporting
 // progress on every read.
 type input struct {
-	ctx      context.Context
+	ctx      context.Context //nolint:containedctx // io.ReaderAt has no context parameter; the reader carries the one of the extraction
 	r        io.ReaderAt
 	progress ProgressFunc
 	size     int64
@@ -290,7 +290,7 @@ func ExtractDir(ctx context.Context, src io.ReaderAt, size int64, format Format,
 	if !format.archive() {
 		return fmt.Errorf("selfupdate: format %v holds no directory", format)
 	}
-	if err := os.Mkdir(dst, 0o755); err != nil {
+	if err = os.Mkdir(dst, 0o755); err != nil {
 		return err
 	}
 	defer func() {

@@ -34,9 +34,11 @@ func lockFile(ctx context.Context, path string) (*fileLock, error) {
 	return takeLock(ctx, path, true)
 }
 
-// tryLockFile takes the lock at path or fails at once with errLocked.
-func tryLockFile(path string) (*fileLock, error) {
-	return takeLock(context.Background(), path, false)
+// tryLockFile takes the lock at path or fails at once with errLocked. The
+// attempt never waits, so cancelling ctx does not interrupt it: crash
+// recovery must run to the end.
+func tryLockFile(ctx context.Context, path string) (*fileLock, error) {
+	return takeLock(context.WithoutCancel(ctx), path, false)
 }
 
 func takeLock(ctx context.Context, path string, wait bool) (*fileLock, error) {
@@ -73,7 +75,7 @@ func acquireSystem(ctx context.Context, path string, wait bool) (*os.File, error
 			return nil, fmt.Errorf("selfupdate: lock: %w", err)
 		}
 		if f == nil {
-			return nil, nil // no file locks here
+			return nil, nil //nolint:nilnil // a nil file means the system has no file locks
 		}
 		ok, err := tryLockSystem(f)
 		switch {

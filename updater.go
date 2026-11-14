@@ -267,7 +267,7 @@ func (u *Updater) journal() (Journal, error) {
 
 func (u *Updater) state() (State, error) {
 	if u.InsecureNoState {
-		return nil, nil
+		return nil, nil //nolint:nilnil // a nil State means the caller opted out of state
 	}
 	if u.State != nil {
 		return u.State, nil
@@ -336,9 +336,9 @@ func (u *Updater) fetchFrom(ctx context.Context, src Source, plan *Plan) (*fetch
 	// A manifest that was not signed is no evidence of anything: never let it
 	// move what later manifests are compared with.
 	if len(opened.KeyIDs) > 0 && !u.InsecureAcceptStale {
-		err := st.Update(ctx, func(d *StateData) error {
-			if err := d.Advance(m.Serial, opened.Hash); err != nil {
-				return err
+		err = st.Update(ctx, func(d *StateData) error {
+			if aerr := d.Advance(m.Serial, opened.Hash); aerr != nil {
+				return aerr
 			}
 			d.ensureInstallID()
 			u.prune(d, m)
@@ -464,7 +464,7 @@ func (u *Updater) Check(ctx context.Context) (*Plan, error) {
 	opened := f.opened
 	m := opened.Manifest
 	if u.OnManifest != nil {
-		if err := u.OnManifest(ctx, opened); err != nil {
+		if err = u.OnManifest(ctx, opened); err != nil {
 			return nil, err
 		}
 	}
@@ -826,7 +826,7 @@ func (u *Updater) install(ctx context.Context, c *Candidate, pending bool) (err 
 	}
 	// Without a place to remember the outcome, a failure would repeat forever.
 	if st != nil && !u.DryRun {
-		if err := st.Update(ctx, func(*StateData) error { return nil }); err != nil {
+		if err = st.Update(ctx, func(*StateData) error { return nil }); err != nil {
 			return fmt.Errorf("selfupdate: state cannot be written: %w", err)
 		}
 	}
@@ -864,7 +864,7 @@ func (u *Updater) install(ctx context.Context, c *Candidate, pending bool) (err 
 		return ErrBusy
 	}
 	for _, f := range files {
-		if err := CheckWritable(filepath.Dir(f.Target)); err != nil {
+		if err = CheckWritable(filepath.Dir(f.Target)); err != nil {
 			return err
 		}
 	}
@@ -1041,7 +1041,7 @@ func (u *Updater) runAction(ctx context.Context, c *Candidate, kind string, st S
 	if err != nil {
 		return err
 	}
-	l, err := tryLockFile(j.stageLock())
+	l, err := tryLockFile(ctx, j.stageLock())
 	if errors.Is(err, errLocked) {
 		return ErrBusy
 	}
@@ -1063,7 +1063,7 @@ func (u *Updater) runAction(ctx context.Context, c *Candidate, kind string, st S
 		// restart must not start a second one.
 		h := &Handoff{At: u.now(), From: c.Current, To: c.Version, Digest: c.artifact.Digest()}
 		var snapshot StateData
-		if err := st.Update(ctx, func(d *StateData) error {
+		if err = st.Update(ctx, func(d *StateData) error {
 			if d.Handoff != nil {
 				return ErrBusy
 			}

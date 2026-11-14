@@ -15,7 +15,7 @@ import (
 
 // download runs Download and returns the content read back through the
 // returned file.
-func download(t testing.TB, ctx context.Context, src Source, a Artifact, dst string, progress ProgressFunc) (string, error) {
+func download(t testing.TB, ctx context.Context, src Source, a Artifact, dst string, progress ProgressFunc) (string, error) { //nolint:revive // t comes first in every test helper here, ahead of the context
 	t.Helper()
 	f, err := Download(ctx, src, a, dst, progress)
 	if err != nil {

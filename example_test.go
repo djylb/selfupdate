@@ -15,7 +15,7 @@ import (
 const releaseKey = "ed25519:11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
 
 // Example shows the life cycle of a program that updates itself.
-func Example() {
+func Example() { //nolint:testableexamples // it needs a network and a restart, so it is compiled but never run
 	ctx := context.Background()
 	// First thing on every start: finish or undo an earlier update.
 	j, err := selfupdate.ExecutableJournal()
@@ -40,13 +40,13 @@ func Example() {
 	case selfupdate.StatusPending:
 		// Running the new version for the first time: check health, then
 		// confirm. Exiting without Commit rolls back on the next start.
-		if err := j.Commit(ctx); err != nil {
+		if err = j.Commit(ctx); err != nil {
 			log.Print(err)
 		}
 	case selfupdate.StatusRolledBack:
 		// The old files are back: remember the failure, so the next checks
 		// wait before trying again, and run the old code.
-		if err := u.RecordOutcome(ctx, out); err != nil {
+		if err = u.RecordOutcome(ctx, out); err != nil {
 			log.Print(err)
 		}
 		restart()
@@ -115,7 +115,7 @@ func ExampleSignManifest() {
 // with no confirmation step, from a directory such as a mounted drive.
 // The data file has its own journal, so it never waits for a pending
 // update of the program.
-func ExampleUpdater_Install() {
+func ExampleUpdater_Install() { //nolint:testableexamples // it writes under /var/lib, so it is compiled but never run
 	pub, _ := selfupdate.ParsePublicKey(releaseKey)
 	const db = "/var/lib/app/rules.db"
 	u := &selfupdate.Updater{

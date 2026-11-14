@@ -12,5 +12,5 @@ func relaunch(exe string, argv []string) error {
 	if err != nil {
 		return err
 	}
-	return syscall.Exec(exe, argv, os.Environ())
+	return syscall.Exec(exe, argv, os.Environ()) //nolint:gosec // exe and argv are the caller's to choose; relaunching them is the function's purpose
 }

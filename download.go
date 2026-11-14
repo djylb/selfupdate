@@ -27,7 +27,7 @@ type ProgressFunc func(done, total int64)
 // over, and so does a resumed file that turns out not to match. Only the
 // digests the artifact lists are computed. progress may be nil.
 func Download(ctx context.Context, src Source, a Artifact, dst string, progress ProgressFunc) (_ *os.File, err error) {
-	if err := a.validate(); err != nil {
+	if err = a.validate(); err != nil {
 		return nil, err
 	}
 	f, err := os.OpenFile(dst, os.O_RDWR|os.O_CREATE, 0o600)
@@ -87,13 +87,13 @@ func fetch(ctx context.Context, src Source, a Artifact, f *os.File, h *hasher, h
 	switch start {
 	case have:
 	case 0:
-		if err := restart(f, h); err != nil {
+		if err = restart(f, h); err != nil {
 			return err
 		}
 	default:
 		return fmt.Errorf("selfupdate: source resumed at %d, not %d or 0", start, have)
 	}
-	if _, err := f.Seek(start, io.SeekStart); err != nil {
+	if _, err = f.Seek(start, io.SeekStart); err != nil {
 		return err
 	}
 	w := &progressWriter{w: io.MultiWriter(f, h), done: start, total: a.Size, fn: progress}

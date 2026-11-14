@@ -49,6 +49,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -201,7 +202,7 @@ func checkMembers(file string, a selfupdate.Artifact, names []string) error {
 	defer func() { _ = f.Close() }()
 	members := make([]selfupdate.Member, len(names))
 	for i, n := range names {
-		members[i] = selfupdate.Member{Name: n, Path: filepath.Join(dir, fmt.Sprint(i))}
+		members[i] = selfupdate.Member{Name: n, Path: filepath.Join(dir, strconv.Itoa(i))}
 	}
 	if err := selfupdate.Extract(context.Background(), f, a.Size, a.Format, members, selfupdate.ExtractOptions{}); err != nil {
 		return fmt.Errorf("artifact: %w", err)
@@ -226,7 +227,7 @@ func addToManifest(path, version, channel, notes string, provides []string, a se
 	}
 	var r *selfupdate.Release
 	for i := range m.Releases {
-		if c, err := selfupdate.CompareVersions(m.Releases[i].Version, version); err == nil && c == 0 {
+		if c, cerr := selfupdate.CompareVersions(m.Releases[i].Version, version); cerr == nil && c == 0 {
 			r = &m.Releases[i]
 		}
 	}
@@ -536,7 +537,7 @@ func checkArtifacts(ctx context.Context, dir string, fetch bool, m *selfupdate.M
 	}
 	defer func() { _ = os.RemoveAll(tmp) }()
 	for i, j := range jobs {
-		f, err := selfupdate.Download(ctx, j.src, j.a, filepath.Join(tmp, fmt.Sprint(i)), nil)
+		f, err := selfupdate.Download(ctx, j.src, j.a, filepath.Join(tmp, strconv.Itoa(i)), nil)
 		if err != nil {
 			return fmt.Errorf("verify: release %s, %s: %w", j.version, j.a.URL, err)
 		}
@@ -599,10 +600,10 @@ func verifyFile(args []string, _ io.Reader, stdout io.Writer) error {
 	var sigs []selfupdate.Signature
 	dec := json.NewDecoder(strings.NewReader(string(data)))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&sigs); err != nil {
+	if err = dec.Decode(&sigs); err != nil {
 		return fmt.Errorf("%s: %w", *sigFile, err)
 	}
-	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+	if _, err = dec.Token(); !errors.Is(err, io.EOF) {
 		return fmt.Errorf("%s: trailing data", *sigFile)
 	}
 	f, err := os.Open(flags.Arg(0))

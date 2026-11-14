@@ -59,8 +59,9 @@ func nextOf(rt *Route) string {
 func TestResolvePlainSelection(t *testing.T) {
 	rng := rand.New(rand.NewPCG(3, 4))
 	for range 300 {
-		var releases []Release
-		for i := range rng.IntN(6) {
+		count := rng.IntN(6)
+		releases := make([]Release, 0, count)
+		for i := range count {
 			r := rel(fmt.Sprintf("1.%d.0", i))
 			switch rng.IntN(3) {
 			case 0:
@@ -117,8 +118,8 @@ func TestResolvePrefersCertain(t *testing.T) {
 		t.Fatalf("route %+v", rt)
 	}
 	q.LocalRules = []Rule{{ID: "failed", Effect: EffectBlock, To: "=1.9.0"}}
-	if rt := resolve(t, m, q); nextOf(rt) != "1.8.0" {
-		t.Fatalf("after failure %+v", rt)
+	if rt2 := resolve(t, m, q); nextOf(rt2) != "1.8.0" {
+		t.Fatalf("after failure %+v", rt2)
 	}
 	// Standing in front of the gate it holds; the reason is there.
 	q.LocalRules, q.Current, q.Capabilities = nil, "1.9.0", []string{"P"}
@@ -269,8 +270,8 @@ func TestResolveGates(t *testing.T) {
 		t.Errorf("unknown rule: %+v", rt)
 	}
 	m.Rules[0].IfUnknown = "ignore"
-	if rt := resolve(t, m, Query{Current: "1.0.0"}); nextOf(rt) != "2.0.0" {
-		t.Errorf("ignored rule: %+v", rt)
+	if rt2 := resolve(t, m, Query{Current: "1.0.0"}); nextOf(rt2) != "2.0.0" {
+		t.Errorf("ignored rule: %+v", rt2)
 	}
 	// A notice informs and never routes, even one this client cannot read.
 	m.Rules = []Rule{
@@ -633,8 +634,9 @@ func TestLintRejectsOpenPrerelease(t *testing.T) {
 
 func TestLintFindings(t *testing.T) {
 	codes := func(m *Manifest, o LintOptions) []string {
-		var out []string
-		for _, f := range m.Lint(o).Findings {
+		findings := m.Lint(o).Findings
+		out := make([]string, 0, len(findings))
+		for _, f := range findings {
 			out = append(out, f.Code)
 		}
 		return out

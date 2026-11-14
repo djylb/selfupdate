@@ -26,7 +26,7 @@ func listDir(t testing.TB, dir string) []string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var names []string
+	names := make([]string, 0, len(entries))
 	for _, e := range entries {
 		names = append(names, e.Name())
 	}
@@ -139,7 +139,7 @@ func TestJournalImmediate(t *testing.T) {
 // TestJournalCrashRecovery replays every point at which a crash can stop
 // Replace and checks that Startup restores the old files.
 func TestJournalCrashRecovery(t *testing.T) {
-	for crash := 0; crash <= 4; crash++ {
+	for crash := range 5 {
 		dir := t.TempDir()
 		a, b := filepath.Join(dir, "a"), filepath.Join(dir, "b")
 		must(t, os.WriteFile(a, []byte("old a"), 0o644))
@@ -340,9 +340,10 @@ func TestRollbackFailureInjection(t *testing.T) {
 	// run reports whether the failure was injected, that is, whether the
 	// rollback took that many renames or steps.
 	run := func(t *testing.T, failRename, crashStep int) (injected bool) {
+		t.Helper()
 		dir := t.TempDir()
 		names := []string{"a", "b", "c"}
-		var set []Replacement
+		set := make([]Replacement, 0, len(names))
 		for _, n := range names {
 			p := filepath.Join(dir, n)
 			must(t, os.WriteFile(p, []byte("old "+n), 0o644))
@@ -351,7 +352,7 @@ func TestRollbackFailureInjection(t *testing.T) {
 		j := JournalFor(set[0].Target)
 		renames, steps := 0, 0
 		swapping := true
-		testHookRename = func(from, to string) error {
+		testHookRename = func(from, _ string) error {
 			if swapping && from == set[2].Staged {
 				swapping = false // c's swap fails: the rollback starts
 				return errInjected

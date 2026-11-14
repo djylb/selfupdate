@@ -1,0 +1,102 @@
+version: "2"
+
+linters:
+  default: all
+  disable:
+    # Formatting and naming style that gofmt and the code's idiom already
+    # settle: blank-line placement, short names in short scopes, the
+    # if err := f(); err != nil form, embedded-field spacing, line length.
+    - wsl
+    - wsl_v5
+    - nlreturn
+    - varnamelen
+    - noinlineerr
+    - embeddedstructfieldcheck
+    - lll
+    # Zero values are ready to use throughout the package; literals name
+    # only the fields they set.
+    - exhaustruct
+    - exhaustruct_v5
+    # Functions are ordered by topic, next to the code they serve.
+    - funcorder
+    # Size and nesting metrics flag the step-by-step update and recovery
+    # sequences, which read best written out in one function.
+    - cyclop
+    - gocognit
+    - gocyclo
+    - nestif
+    - funlen
+    - maintidx
+    # Tests use shared process state (working directory, environment,
+    # the clock) and run in order; internal tests need unexported state.
+    - paralleltest
+    - tparallel
+    - testpackage
+    # Errors are returned with the context the callers need already added
+    # at the point of failure, not at every package boundary.
+    - wrapcheck
+    # Errors here are one-off diagnostics for people; callers branch on the
+    # exported sentinel and typed errors, which are declared as such.
+    - err113
+    # The JSON field names are the signed wire and state format, fixed in
+    # snake_case.
+    - tagliatelle
+    # State is the package's interface: constructors return it.
+    - ireturn
+    # Named results document what a function returns.
+    - nonamedreturns
+    # Package state is deliberate: injectable hooks and fixed tables.
+    - gochecknoglobals
+    # Constants are explained where they are used.
+    - mnd
+    # The module is standard-library only; deps_test.go enforces it.
+    - depguard
+    # Deprecated, replaced by gomodguard_v2.
+    - gomodguard
+  settings:
+    govet:
+      enable-all: true
+      disable:
+        # Checked on its own, as fieldalignment; what remains are
+        # pointer-byte reports, for which fields keep their order of
+        # meaning.
+        - fieldalignment
+    exhaustive:
+      default-signifies-exhaustive: true
+    thelper:
+      tb:
+        # testing.TB parameters are named t, like the other test parameters.
+        name: false
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+  exclusions:
+    rules:
+      # Tests build errors in place, repeat their case names and unpack
+      # fixtures they partly ignore; they open files and run the test
+      # binary by path.
+      - path: (_test\.go|internal/leakcheck/)
+        linters:
+          - goconst
+          - dogsled
+      # Tests create their fixtures with ordinary file modes, run the test
+      # binary by path, seed their own random generators and index slices
+      # they just sized.
+      - path: _test\.go
+        linters:
+          - gosec
+        text: "G204|G301|G302|G304|G306|G404|G602"
+      # Helper processes of the tests report on standard output.
+      - path: _test\.go
+        linters:
+          - forbidigo
+      # The library takes file paths from its caller by design (nothing from
+      # a manifest or archive chooses one), and extracted directories get the
+      # usual 0755 under the umask.
+      - linters:
+          - gosec
+        text: "G301|G304|G703"
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

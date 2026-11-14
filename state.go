@@ -142,7 +142,7 @@ func (s fileState) read() (StateData, error) {
 	}
 	var d StateData
 	if json.Unmarshal(data, &d) != nil {
-		return StateData{}, nil
+		return StateData{}, nil //nolint:nilerr // a damaged file counts as a first run, as FileState documents
 	}
 	return d, nil
 }
@@ -162,7 +162,7 @@ func (s fileState) Update(ctx context.Context, fn func(*StateData) error) error 
 	if err != nil {
 		return err
 	}
-	if err := fn(&d); err != nil {
+	if err = fn(&d); err != nil {
 		return err
 	}
 	data, err := json.Marshal(&d)

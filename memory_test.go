@@ -72,8 +72,8 @@ func TestActionIsExclusiveAndRecordedFirst(t *testing.T) {
 	p2, err := u2.Check(bg)
 	must(t, err)
 	u1.Actions = map[string]ActionFunc{"inst": func(ctx context.Context, _ ActionContext) (ActionResult, error) {
-		d, err := u1.State.Load(ctx)
-		must(t, err)
+		d, lerr := u1.State.Load(ctx)
+		must(t, lerr)
 		if d.Handoff == nil {
 			t.Error("no handoff recorded before the action ran")
 		}
@@ -82,7 +82,7 @@ func TestActionIsExclusiveAndRecordedFirst(t *testing.T) {
 	}}
 	p1, err := u1.Check(bg)
 	must(t, err)
-	if err := u1.Apply(bg, p1.Candidate); err == nil {
+	if err = u1.Apply(bg, p1.Candidate); err == nil {
 		t.Error("the action's error was lost")
 	}
 	if !errors.Is(second, ErrBusy) {
@@ -113,7 +113,10 @@ func TestUncomparableSourceFallsBack(t *testing.T) {
 	dir := t.TempDir()
 	m := manifestOf("app", dataRel("2.0.0"))
 	u := memUpdater(t, dir, m, "1.0.0")
-	good := u.Sources[0].(memSource)
+	good, ok := u.Sources[0].(memSource)
+	if !ok {
+		t.Fatalf("source is %T", u.Sources[0])
+	}
 	empty := good
 	empty.data = nil
 	u.Sources = []Source{empty, good}

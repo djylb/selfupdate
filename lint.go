@@ -155,7 +155,7 @@ func (m *Manifest) simPlatforms() []simPlatform {
 	}
 	// Values only rules name are tried too, with a value outside them for rules
 	// that negate.
-	named := map[string]map[string]bool{"os": {}, "arch": {}, "name": {}}
+	named := map[string]map[string]bool{factOS: {}, factArch: {}, factName: {}}
 	for _, r := range m.allRules() {
 		for i := range r.When {
 			if c := &r.When[i]; named[c.Fact] != nil {
@@ -165,15 +165,15 @@ func (m *Manifest) simPlatforms() []simPlatform {
 			}
 		}
 	}
-	if len(named["os"])+len(named["arch"])+len(named["name"]) > 0 {
+	if len(named[factOS])+len(named[factArch])+len(named[factName]) > 0 {
 		for _, p := range out {
-			named["os"][p.os], named["arch"][p.arch], named["name"][p.name] = true, true, true
+			named[factOS][p.os], named[factArch][p.arch], named[factName][p.name] = true, true, true
 		}
-		named["os"]["other"], named["arch"]["other"] = true, true
-		out = nil
-		for os := range named["os"] {
-			for arch := range named["arch"] {
-				for name := range named["name"] {
+		named[factOS]["other"], named[factArch]["other"] = true, true
+		out = make([]simPlatform, 0, len(named[factOS])*len(named[factArch])*len(named[factName]))
+		for os := range named[factOS] {
+			for arch := range named[factArch] {
+				for name := range named[factName] {
 					out = append(out, simPlatform{os, arch, name})
 				}
 			}
@@ -210,11 +210,23 @@ func (m *Manifest) simGrants() [][]string {
 		names = append(names, g)
 	}
 	slices.Sort(names)
-	out := [][]string{nil, names}
+	out := make([][]string, 0, 2+len(names))
+	out = append(out, nil, names)
 	for _, g := range names {
 		out = append(out, []string{g})
 	}
 	return out
+}
+
+// canonicalJSON is the encoding two values are compared by. Rules and facts
+// were decoded from JSON, so they always encode; a failure would yield "",
+// which equal values still share.
+func canonicalJSON(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	return string(b)
 }
 
 // simFacts lists the values to try per fact, and the facts that cannot be
@@ -402,7 +414,7 @@ func (m *Manifest) lintRules(add lintAdd) {
 				}
 			}
 		}
-		if r.Effect == EffectBlock && r.To == "" && r.IfUnknown != "ignore" && len(r.Requires) > 0 && len(r.Unlock) == 0 {
+		if r.Effect == EffectBlock && r.To == "" && r.IfUnknown != ifUnknownSkip && len(r.Requires) > 0 && len(r.Unlock) == 0 {
 			add(LintError, "stuck-old-clients", "rule %s: a client not knowing it can never update", r.ID)
 		}
 		if r.Effect == EffectBlock && len(r.Unlock) == 0 && r.URL == "" {
@@ -411,7 +423,7 @@ func (m *Manifest) lintRules(add lintAdd) {
 		from, _ := parseOrAll(r.From)
 		for i := range r.When {
 			c := &r.When[i]
-			if !isBuiltinFact(c.Fact) && !m.Facts[c.Fact].Stable && c.Missing == "match" && r.Effect == EffectBlock && !hasUpperBound(from) {
+			if !isBuiltinFact(c.Fact) && !m.Facts[c.Fact].Stable && c.Missing == missingMatch && r.Effect == EffectBlock && !hasUpperBound(from) {
 				add(LintWarn, "gate-reopens", "rule %s: versions that stop reporting %s are held again; give from an upper bound", r.ID, c.Fact)
 			}
 		}
@@ -497,9 +509,7 @@ func (m *Manifest) lintPrevious(add lintAdd, o LintOptions) {
 			continue
 		}
 		if slices.Contains(r.Unlock, "accept:"+r.ID) {
-			a, _ := json.Marshal(before)
-			b, _ := json.Marshal(r)
-			if string(a) != string(b) {
+			if canonicalJSON(before) != canonicalJSON(r) {
 				add(LintError, "accept-changed", "rule %s changed but keeps its id: earlier acceptance would carry over", r.ID)
 			}
 		}
@@ -508,8 +518,7 @@ func (m *Manifest) lintPrevious(add lintAdd, o LintOptions) {
 	newRows, _ := m.Simulate(SimOptions{Capabilities: o.Capabilities, Budget: o.Budget})
 	goals := map[string]string{}
 	key := func(r *RouteRow) string {
-		f, _ := json.Marshal(r.Facts)
-		return r.From + "|" + r.OS + "|" + r.Arch + "|" + r.Name + "|" + strings.Join(r.Grants, ",") + "|" + string(f)
+		return r.From + "|" + r.OS + "|" + r.Arch + "|" + r.Name + "|" + strings.Join(r.Grants, ",") + "|" + canonicalJSON(r.Facts)
 	}
 	for i := range oldRows {
 		goals[key(&oldRows[i])] = oldRows[i].Goal

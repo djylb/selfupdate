@@ -235,25 +235,25 @@ func (j Journal) exists() bool {
 // if there are any. A lock somebody holds is left alone. The stage lock is
 // swept under the journal lock, under which alone [Journal.Stage] takes
 // it, so a sweep never makes Stage fail.
-func (j Journal) sweepLocks() {
+func (j Journal) sweepLocks(ctx context.Context) {
 	if !lockFileExists(j.opLock()) && !lockFileExists(j.stageLock()) {
 		return
 	}
-	l, err := tryLockFile(j.opLock())
+	l, err := tryLockFile(ctx, j.opLock())
 	if err != nil {
 		return // somebody is working on the journal and sweeps after
 	}
-	j.sweepStageLock()
+	j.sweepStageLock(ctx)
 	l.unlock()
 }
 
 // sweepStageLock deletes a stage lock file left by a dead stager. The
 // caller holds the journal lock.
-func (j Journal) sweepStageLock() {
+func (j Journal) sweepStageLock(ctx context.Context) {
 	if !lockFileExists(j.stageLock()) {
 		return
 	}
-	if l, err := tryLockFile(j.stageLock()); err == nil {
+	if l, err := tryLockFile(ctx, j.stageLock()); err == nil {
 		l.unlock()
 	}
 }
@@ -361,7 +361,7 @@ func transientRename(err error) bool {
 	return false
 }
 
-// move renames from to to and makes the rename durable.
+// move renames the file at from to the path to and makes the rename durable.
 func (j Journal) move(from, to string) error {
 	if err := j.rename(from, to); err != nil {
 		return err
@@ -445,7 +445,7 @@ func (j Journal) Stage(ctx context.Context, targets ...string) (*Staged, error) 
 		}
 		// Stage locks are taken and swept under the journal lock, or held by
 		// a running action for its whole run; held means somebody is at work.
-		sl, err := tryLockFile(j.stageLock())
+		sl, err := tryLockFile(ctx, j.stageLock())
 		if errors.Is(err, errLocked) {
 			return ErrBusy
 		}
@@ -639,7 +639,7 @@ func prepare(f *journalFile) error {
 			return fmt.Errorf("selfupdate: %s and %s are not of the same kind", f.Target, f.Staged)
 		}
 		f.Existed = true
-		if err := os.Chmod(f.Staged, fi.Mode().Perm()); err != nil {
+		if err = os.Chmod(f.Staged, fi.Mode().Perm()); err != nil {
 			return err
 		}
 		return copyOwner(f.Staged, fi)
@@ -844,12 +844,12 @@ func (j Journal) Startup(ctx context.Context, maxBoots int) (Outcome, error) {
 
 func (j Journal) recover(ctx context.Context, maxBoots int) (Outcome, error) {
 	if !j.exists() {
-		j.sweepLocks()
+		j.sweepLocks(ctx)
 		return Outcome{Status: StatusIdle}, nil
 	}
 	var out Outcome
 	err := j.withLock(ctx, func() error {
-		defer j.sweepStageLock() // a stage lock file left by a dead stager
+		defer j.sweepStageLock(ctx) // a stage lock file left by a dead stager
 		st, ok, err := j.load()
 		if err != nil || !ok {
 			return err
@@ -860,7 +860,7 @@ func (j Journal) recover(ctx context.Context, maxBoots int) (Outcome, error) {
 			out = Outcome{}
 			return j.cleanup(&st)
 		case phaseStaging:
-			sl, err := tryLockFile(j.stageLock())
+			sl, err := tryLockFile(ctx, j.stageLock())
 			if errors.Is(err, errLocked) {
 				return ErrBusy
 			}

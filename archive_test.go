@@ -95,7 +95,7 @@ func TestExtractCancel(t *testing.T) {
 	}
 	var last int64
 	must(t, Extract(t.Context(), bytes.NewReader(data), int64(len(data)), FormatTarGzip, []Member{{Name: "app", Path: filepath.Join(dir, "p")}},
-		ExtractOptions{Progress: func(done, total int64) { last = done }}))
+		ExtractOptions{Progress: func(done, _ int64) { last = done }}))
 	if last <= 0 || last > int64(len(data)) {
 		t.Errorf("progress %d of %d", last, len(data))
 	}
@@ -356,6 +356,7 @@ func FuzzExtractZip(f *testing.F) {
 }
 
 func fuzzExtract(t *testing.T, data []byte, format Format) {
+	t.Helper()
 	root := t.TempDir()
 	src := writeTemp(t, root, "in", data)
 	lim := ExtractOptions{MaxFileSize: 1 << 16, MaxTotalSize: 1 << 20, MaxEntries: 64}

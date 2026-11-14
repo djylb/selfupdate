@@ -198,12 +198,12 @@ func TestUpdaterSameMemberTwiceAndVerify(t *testing.T) {
 	other := filepath.Join(t.TempDir(), "app")
 	u.Files = []File{{Member: "app", Target: "app", Mode: 0o755}, {Member: "app", Target: other, Mode: 0o755}}
 	var seen []string
-	u.Verify = func(_ context.Context, c *Candidate, staged []string, artifact io.ReaderAt) error {
+	u.Verify = func(ctx context.Context, c *Candidate, staged []string, artifact io.ReaderAt) error {
 		for _, p := range staged {
 			seen = append(seen, readFile(t, p))
 		}
 		dat := filepath.Join(t.TempDir(), "app.dat")
-		return Extract(t.Context(), artifact, c.Artifact.Size, c.Artifact.Format, []Member{{Name: "app.dat", Path: dat}}, ExtractOptions{})
+		return Extract(ctx, artifact, c.Artifact.Size, c.Artifact.Format, []Member{{Name: "app.dat", Path: dat}}, ExtractOptions{})
 	}
 	c := check(t, u)
 	u.DryRun = true

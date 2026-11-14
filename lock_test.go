@@ -42,7 +42,7 @@ func helperHold(path string) error {
 // helperTryLock tries the lock at path once and prints "locked" or
 // "busy": trylock <path>.
 func helperTryLock(path string) error {
-	l, err := tryLockFile(path)
+	l, err := tryLockFile(bg, path)
 	if errors.Is(err, errLocked) {
 		_, err = fmt.Println("busy")
 		return err
@@ -59,7 +59,7 @@ func TestFileLock(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "x.lock")
 	l, err := lockFile(bg, p)
 	must(t, err)
-	if _, err := tryLockFile(p); !errors.Is(err, errLocked) {
+	if _, err := tryLockFile(bg, p); !errors.Is(err, errLocked) {
 		t.Fatalf("second lock: %v", err)
 	}
 	ctx, cancel := context.WithTimeout(bg, 20*time.Millisecond)
@@ -120,9 +120,9 @@ func TestLockOfDeadProcess(t *testing.T) {
 	must(t, os.WriteFile(a, []byte("old"), 0o644))
 	j := JournalFor(a)
 	must(t, j.Replace(bg, []Replacement{stage(t, a, "new")}, ReplaceOptions{Pending: true}))
-	self, err := os.Executable()
-	must(t, err)
-	cmd := exec.Command(self, "hold", j.opLock())
+	self, eerr := os.Executable()
+	must(t, eerr)
+	cmd := exec.CommandContext(t.Context(), self, "hold", j.opLock())
 	cmd.Env = append(os.Environ(), helperEnv+"=1")
 	stdout, err := cmd.StdoutPipe()
 	must(t, err)
@@ -222,15 +222,15 @@ func TestStaged(t *testing.T) {
 		must(t, os.WriteFile(p, []byte("new"), 0o644))
 	}
 	// The stager is alive (this process): others see it busy.
-	if _, err := j.Recover(bg); !errors.Is(err, ErrBusy) {
+	if _, err = j.Recover(bg); !errors.Is(err, ErrBusy) {
 		t.Fatalf("recover while staging: %v", err)
 	}
-	if _, err := j.Stage(bg, a); !errors.Is(err, ErrBusy) {
+	if _, err = j.Stage(bg, a); !errors.Is(err, ErrBusy) {
 		t.Fatalf("second stage: %v", err)
 	}
 	must(t, s.Abort(bg))
 	must(t, s.Abort(bg))
-	if err := s.Replace(bg, ReplaceOptions{}); !errors.Is(err, ErrStageEnded) {
+	if err = s.Replace(bg, ReplaceOptions{}); !errors.Is(err, ErrStageEnded) {
 		t.Fatalf("replace after abort: %v", err)
 	}
 	if got := listDir(t, dir); !slices.Equal(got, []string{"a"}) {
@@ -363,27 +363,27 @@ func TestLockFileIdentity(t *testing.T) {
 	p, q := filepath.Join(dir, "x.lock"), filepath.Join(dir, "y.lock")
 	l, err := lockFile(bg, p)
 	must(t, err)
-	if err := os.Link(p, q); err != nil {
+	if err = os.Link(p, q); err != nil {
 		l.unlock()
 		t.Skip(err)
 	}
-	if _, err := tryLockFile(q); !errors.Is(err, errLocked) {
+	if _, err = tryLockFile(bg, q); !errors.Is(err, errLocked) {
 		t.Fatalf("lock through a second path: %v", err)
 	}
 	// Closing the file of the failed attempt must not have dropped the
 	// lock, which fcntl does to every lock of the process on the file.
 	if canRunChildren() {
-		self, err := os.Executable()
-		must(t, err)
-		cmd := exec.Command(self, "trylock", p)
+		self, eerr := os.Executable()
+		must(t, eerr)
+		cmd := exec.CommandContext(t.Context(), self, "trylock", p)
 		cmd.Env = append(os.Environ(), helperEnv+"=1")
-		out, err := cmd.Output()
-		if err != nil || strings.TrimSpace(string(out)) != "busy" {
-			t.Errorf("other process: %q %v", out, err)
+		out, oerr := cmd.Output()
+		if oerr != nil || strings.TrimSpace(string(out)) != "busy" {
+			t.Errorf("other process: %q %v", out, oerr)
 		}
 	}
 	l.unlock()
-	l2, err := tryLockFile(q)
+	l2, err := tryLockFile(bg, q)
 	must(t, err)
 	l2.unlock()
 }

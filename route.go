@@ -246,9 +246,22 @@ func LibraryCapabilities() []string {
 	}
 }
 
+// The fixed spellings of the rule and fact vocabulary.
+const (
+	factOS          = "os"
+	factArch        = "arch"
+	factName        = "name"
+	factToLabel     = "to.label"
+	factEdgeCrosses = "edge.crosses"
+	ifUnknownBlock  = "block"
+	ifUnknownSkip   = "ignore"
+	missingMatch    = "match"
+	missingNoMatch  = "nomatch"
+)
+
 func isBuiltinFact(name string) bool {
 	switch name {
-	case "os", "arch", "name", "to.label", "edge.crosses":
+	case factOS, factArch, factName, factToLabel, factEdgeCrosses:
 		return true
 	}
 	return false
@@ -264,7 +277,7 @@ func (m *Manifest) checkRule(r *Rule, local bool) error {
 		return fmt.Errorf("unknown effect %q", r.Effect)
 	case local && r.Effect == EffectAllow:
 		return errors.New("a local rule cannot allow")
-	case r.IfUnknown != "" && r.IfUnknown != "block" && r.IfUnknown != "ignore":
+	case r.IfUnknown != "" && r.IfUnknown != ifUnknownBlock && r.IfUnknown != ifUnknownSkip:
 		return fmt.Errorf("unknown if_unknown %q", r.IfUnknown)
 	}
 	for _, s := range []string{r.From, r.To} {
@@ -300,7 +313,7 @@ func (m *Manifest) checkRule(r *Rule, local bool) error {
 		switch {
 		case !local && !declared:
 			return fmt.Errorf("fact %s: not declared", c.Fact)
-		case c.Missing != "match" && c.Missing != "nomatch":
+		case c.Missing != missingMatch && c.Missing != missingNoMatch:
 			return fmt.Errorf("fact %s: missing must be match or nomatch", c.Fact)
 		case !local && c.Range != "" && f.Type != "version":
 			return fmt.Errorf("fact %s: range needs type version", c.Fact)
@@ -466,7 +479,7 @@ func (e *engine) add(r *Rule, kind ReasonKind, local bool) {
 	for _, c := range r.Requires {
 		unknown = unknown || !e.caps[c]
 	}
-	if unknown && (r.IfUnknown == "ignore" || r.Effect == EffectNotice) {
+	if unknown && (r.IfUnknown == ifUnknownSkip || r.Effect == EffectNotice) {
 		return
 	}
 	cr := &compiledRule{r: r, kind: kind, unknown: unknown}
@@ -514,7 +527,7 @@ func (e *engine) values(fact string, u, t *node) []string {
 	switch fact {
 	case "os":
 		return []string{e.q.OS}
-	case "arch":
+	case factArch:
 		return []string{e.q.Arch}
 	case "name":
 		return []string{e.q.Name}
@@ -537,7 +550,7 @@ func (cc *compiledCond) test(values []string) bool {
 		return cc.cond.Negate
 	}
 	if len(values) == 0 {
-		return cc.cond.Missing == "match"
+		return cc.cond.Missing == missingMatch
 	}
 	one := func(s string) bool {
 		if cc.isRange {

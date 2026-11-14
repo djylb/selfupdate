@@ -93,15 +93,15 @@ func TestSecondInstallerNeitherWaitsNorRepeats(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- first.Apply(bg, p1.Candidate) }()
 	<-entered
-	if err := second.Apply(bg, p2.Candidate); !errors.Is(err, ErrBusy) {
+	if err = second.Apply(bg, p2.Candidate); !errors.Is(err, ErrBusy) {
 		t.Errorf("during the action: %v", err)
 	}
 	close(release)
 	must(t, <-done)
-	if err := second.Apply(bg, p2.Candidate); !errors.Is(err, ErrPendingRestart) {
+	if err = second.Apply(bg, p2.Candidate); !errors.Is(err, ErrPendingRestart) {
 		t.Errorf("after the action: %v", err)
 	}
-	if _, err := second.Check(bg); !errors.Is(err, ErrPendingRestart) {
+	if _, err = second.Check(bg); !errors.Is(err, ErrPendingRestart) {
 		t.Errorf("check after the action: %v", err)
 	}
 	// The new version takes over and the record ends without a failure.
