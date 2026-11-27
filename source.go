@@ -27,7 +27,8 @@ type Source interface {
 	Fetch(ctx context.Context) ([]byte, error)
 	// Open returns the content of the artifact a, as listed in the
 	// manifest, from byte offset on. offset is zero or a resumption point
-	// below a.Size. A source that cannot start there returns the content
+	// below a.Size (below the size bound for an artifact of [UnknownSize]).
+	// A source that cannot start there returns the content
 	// from the beginning; start reports where r begins: offset or zero.
 	// The caller closes r.
 	Open(ctx context.Context, a Artifact, offset int64) (r io.ReadCloser, start int64, err error)
@@ -69,6 +70,9 @@ func (s *HTTPSource) Fetch(ctx context.Context) ([]byte, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("%w: %s from %s", ErrHTTPStatus, resp.Status, resp.Request.URL.Redacted())
 	}
+	if resp.ContentLength > limit {
+		return nil, fmt.Errorf("%w: response of %d bytes, limit %d", ErrTooLarge, resp.ContentLength, limit)
+	}
 	return readLimited(resp.Body, limit)
 }
 
@@ -78,7 +82,7 @@ func readLimited(r io.Reader, limit int64) ([]byte, error) {
 		return nil, err
 	}
 	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("%w: manifest larger than %d bytes", ErrTooLarge, limit)
+		return nil, fmt.Errorf("%w: response larger than %d bytes", ErrTooLarge, limit)
 	}
 	return data, nil
 }

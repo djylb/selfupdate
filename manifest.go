@@ -204,7 +204,13 @@ func (a *Artifact) Check(size int64, d Digests) error {
 	if err := a.validate(); err != nil {
 		return err
 	}
-	if size != a.Size {
+	return a.compare(size, d)
+}
+
+// compare checks size, unless the artifact's size is unknown, and the
+// digests the artifact lists.
+func (a *Artifact) compare(size int64, d Digests) error {
+	if a.Size != UnknownSize && size != a.Size {
 		return fmt.Errorf("%w: size %d, want %d", ErrDigestMismatch, size, a.Size)
 	}
 	if a.SHA256 != "" && a.SHA256 != hex.EncodeToString(d.SHA256[:]) {
@@ -216,12 +222,19 @@ func (a *Artifact) Check(size int64, d Digests) error {
 	return nil
 }
 
+// validate checks an artifact as a manifest must list it.
 func (a *Artifact) validate() error {
+	if a.Size <= 0 {
+		return fmt.Errorf("%w: artifact %s without size", ErrMalformedManifest, a.Name)
+	}
+	return a.validatePins()
+}
+
+// validatePins checks everything but the size.
+func (a *Artifact) validatePins() error {
 	switch {
 	case a.Name == "", a.URL == "":
 		return fmt.Errorf("%w: artifact without name or url", ErrMalformedManifest)
-	case a.Size <= 0:
-		return fmt.Errorf("%w: artifact %s without size", ErrMalformedManifest, a.Name)
 	case a.SHA256 == "" && a.SHA512 == "":
 		return fmt.Errorf("%w: artifact %s without digest", ErrMalformedManifest, a.Name)
 	case a.SHA256 != "" && !isHex(a.SHA256, sha256.Size):

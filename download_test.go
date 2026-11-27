@@ -17,7 +17,7 @@ import (
 // returned file.
 func download(t testing.TB, ctx context.Context, src Source, a Artifact, dst string, progress ProgressFunc) (string, error) { //nolint:revive // t comes first in every test helper here, ahead of the context
 	t.Helper()
-	f, err := Download(ctx, src, a, dst, progress)
+	f, err := Download(ctx, src, a, dst, DownloadOptions{Progress: progress})
 	if err != nil {
 		return "", err
 	}
@@ -217,6 +217,68 @@ func TestDirSource(t *testing.T) {
 	for _, bad := range []string{"../secret", "/etc/passwd", "file:///etc/passwd", "http://x/app", "bin/app?x"} {
 		if _, _, err := src.Open(t.Context(), artifactFor("app", bad, FormatRaw, data), 0); err == nil {
 			t.Errorf("%q opened", bad)
+		}
+	}
+}
+
+func TestDownloadDigestOnly(t *testing.T) {
+	fs := newFileServer(t)
+	data := []byte("published by digest only")
+	src := &HTTPSource{URL: fs.put("blob", data)}
+	fs.put("empty", []byte{})
+	pinned := func(name string, data []byte, size int64) Artifact {
+		a := artifactFor(name, name, FormatRaw, data)
+		a.SHA512, a.Size = "", size
+		return a
+	}
+	digestOnly := DownloadOptions{DigestOnly: true, MaxSize: 1 << 10}
+
+	// Unknown size, bounded by MaxSize; the destination may be in memory.
+	var m Buffer
+	if err := DownloadTo(t.Context(), src, pinned("blob", data, UnknownSize), &m, digestOnly); err != nil || string(m.Bytes()) != string(data) || m.off != 0 {
+		t.Fatalf("unknown size: %q at %d, %v", m.b, m.off, err)
+	}
+	// A complete unknown-size destination needs no request; a prefix resumes.
+	before := fs.count("blob")
+	if err := DownloadTo(t.Context(), src, pinned("blob", data, UnknownSize), &m, digestOnly); err != nil || fs.count("blob") != before {
+		t.Fatalf("complete: %v, %d requests", err, fs.count("blob")-before)
+	}
+	m = Buffer{b: bytes.Clone(data[:7])}
+	if err := DownloadTo(t.Context(), src, pinned("blob", data, UnknownSize), &m, digestOnly); err != nil || string(m.Bytes()) != string(data) {
+		t.Fatalf("resume: %q %v", m.b, err)
+	}
+	// An empty file is content too.
+	m = Buffer{b: []byte("old")}
+	if err := DownloadTo(t.Context(), src, pinned("empty", nil, 0), &m, digestOnly); err != nil || len(m.Bytes()) != 0 {
+		t.Fatalf("empty: %q %v", m.b, err)
+	}
+	// The bound holds for unknown and published sizes alike.
+	small := DownloadOptions{DigestOnly: true, MaxSize: 4}
+	if err := DownloadTo(t.Context(), src, pinned("blob", data, UnknownSize), &Buffer{}, small); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("unknown size over MaxSize: %v", err)
+	}
+	if err := DownloadTo(t.Context(), src, pinned("blob", data, int64(len(data))), &Buffer{}, small); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("published size over MaxSize: %v", err)
+	}
+	// A wrong digest is refused and nothing is kept.
+	m = Buffer{}
+	if err := DownloadTo(t.Context(), src, pinned("blob", []byte("other"), UnknownSize), &m, digestOnly); !errors.Is(err, ErrDigestMismatch) || len(m.Bytes()) != 0 {
+		t.Errorf("mismatch: %q %v", m.b, err)
+	}
+	// Without the opt-in, a missing or unknown size stays fatal, and so
+	// does an unknown size without a bound.
+	for name, c := range map[string]struct {
+		a Artifact
+		o DownloadOptions
+	}{
+		"empty, signed mode":   {pinned("empty", nil, 0), DownloadOptions{}},
+		"unknown, signed mode": {pinned("blob", data, UnknownSize), DownloadOptions{}},
+		"unknown, no MaxSize":  {pinned("blob", data, UnknownSize), DownloadOptions{DigestOnly: true}},
+		"negative size":        {pinned("blob", data, -2), digestOnly},
+		"no digest":            {Artifact{Name: "blob", URL: "blob", Format: FormatRaw, Size: UnknownSize}, digestOnly},
+	} {
+		if err := DownloadTo(t.Context(), src, c.a, &Buffer{}, c.o); !errors.Is(err, ErrMalformedManifest) {
+			t.Errorf("%s: %v", name, err)
 		}
 	}
 }

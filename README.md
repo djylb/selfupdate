@@ -32,6 +32,7 @@ go get github.com/djylb/selfupdate
   hashes as it streams (only the digests the artifact lists, SHA-256 and
   SHA-512 supported), reports progress and returns the verified file open,
   so the content that is unpacked is the content that was checked.
+  `DownloadTo` writes to any `Dest`, such as the in-memory `Buffer`.
 - **Archives.** `Extract` takes named files out of raw, `.gz` (also
   multi-member), `.tar`, `.tar.gz` and `.zip` artifacts; `ExtractDir`
   unpacks a whole tree with path checks. Symlinks, hard links, devices,
@@ -62,7 +63,7 @@ caches may serve anything. The signing key is the only root of trust.
 | --- | --- |
 | Modified or substituted artifact | The signed manifest pins the exact size and digest of every artifact; content is checked before it is unpacked, and unpacked from the same open file. |
 | Forged manifest | Ed25519 signature over the exact payload bytes, with a context prefix; unsigned manifests are rejected unless `Trust.InsecureSkipSignature` is set. |
-| Hash and package from the same place | Digests come only from the signed manifest, never from a file next to the artifact. |
+| Hash and package from the same place | Digests come only from the signed manifest, never from a file next to the artifact, unless the caller opts in to digest-only trust (`DownloadOptions.DigestOnly`, see [Release sites](#release-sites)). |
 | Rollback to an old, vulnerable release | Going back needs a grant the client gives (`downgrade:any`, or `downgrade:offered` for one the manifest offers); `Update` never does it by itself. |
 | Replay of an old signed manifest (freeze) | Every manifest has an expiry and a serial that only grows; the `State` keeps the highest seen, `MinSerial` covers a lost state. |
 | Ambiguous signed JSON | Duplicate keys, trailing data, repeated versions and repeated rule ids are rejected. Unknown fields are ignored by clients and refused by publishers, so a misspelt field is caught before signing. |
@@ -334,6 +335,33 @@ new files are written, so a crash while writing them leaves nothing behind;
 defer `Staged.Abort`, which does nothing after a successful `Replace`.
 `Journal.Peek` reports the state without changing anything, for status
 displays.
+
+## Release sites
+
+The `releasesrc` package reads releases from a site with the GitHub
+Releases API format, its per-file checksum files and mirrors. `Release`
+makes a source for the latest release of a repository and `Direct` one for
+URL templates; `Endpoints` points the first at another API, download site or
+mirror list (the defaults are named in its documentation).
+
+A `releasesrc.Source` is a `Source`: it serves a signed manifest published
+as a release file, and artifacts named by file name, from the download site
+or else the mirrors. `Source.Pull` fetches files pinned only by the digests
+the publisher posts next to them, into any `Dest`, with resumption and a
+size bound, one result per file, and reports a file whose digest is already
+held as `Unchanged`:
+
+```go
+src, err := releasesrc.Release("owner/data", releasesrc.Endpoints{}, releasesrc.Config{Client: client})
+...
+var buf selfupdate.Buffer
+r := src.Pull(ctx, []releasesrc.Asset{{Name: "rules.db", Dest: &buf, HaveDigest: held}})[0]
+```
+
+Digest-only trust is weaker than a signed manifest: whoever can change the
+release site or a mirror can change both a file and its digest, and nothing
+stops an older release from being served again. Use it for data that a
+publisher does not sign.
 
 ## Restarting and service managers
 

@@ -986,7 +986,7 @@ func (u *Updater) downloadShared(ctx context.Context, c *Candidate, a Artifact, 
 // download fetches the artifact from the source of the manifest, or else from
 // the others, which may be ahead: the content is checked either way.
 func (u *Updater) download(ctx context.Context, c *Candidate, a Artifact, dst string) (*os.File, error) {
-	f, err := Download(ctx, u.Sources[c.sourceIdx], a, dst, u.Progress)
+	f, err := Download(ctx, u.Sources[c.sourceIdx], a, dst, DownloadOptions{Progress: u.Progress})
 	if err == nil {
 		return f, nil
 	}
@@ -998,7 +998,7 @@ func (u *Updater) download(ctx context.Context, c *Candidate, a Artifact, dst st
 		if ctx.Err() != nil {
 			break
 		}
-		f, err := Download(ctx, src, a, dst, u.Progress)
+		f, err := Download(ctx, src, a, dst, DownloadOptions{Progress: u.Progress})
 		if err == nil {
 			return f, nil
 		}

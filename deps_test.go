@@ -27,6 +27,7 @@ func TestPackageDependencies(t *testing.T) {
 		module:                     nil,
 		leakcheck:                  nil,
 		module + "/cmd/selfupdate": {module},
+		module + "/releasesrc":     {module},
 	}
 	listed, err := exec.CommandContext(t.Context(), goCmd, "list", module+"/...").Output()
 	if err != nil {

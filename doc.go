@@ -16,6 +16,10 @@
 //     [Manifest.Simulate] for reviewing them before signing;
 //   - [Download] fetches an artifact from a Source with resumption, a size
 //     bound and progress, and returns it verified against the manifest;
+//     [DownloadTo] writes to any [Dest], and [DownloadOptions.DigestOnly]
+//     accepts digests published without a signed manifest, a weaker trust;
+//   - the releasesrc subpackage reads release sites, their checksum files
+//     and mirrors;
 //   - [Extract] and [ExtractDir] unpack raw, gzip, tar, tar.gz and zip
 //     files without letting entry names choose output paths;
 //   - a [Journal] swaps a set of files and directories by rename, keeps

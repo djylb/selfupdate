@@ -537,7 +537,7 @@ func checkArtifacts(ctx context.Context, dir string, fetch bool, m *selfupdate.M
 	}
 	defer func() { _ = os.RemoveAll(tmp) }()
 	for i, j := range jobs {
-		f, err := selfupdate.Download(ctx, j.src, j.a, filepath.Join(tmp, strconv.Itoa(i)), nil)
+		f, err := selfupdate.Download(ctx, j.src, j.a, filepath.Join(tmp, strconv.Itoa(i)), selfupdate.DownloadOptions{})
 		if err != nil {
 			return fmt.Errorf("verify: release %s, %s: %w", j.version, j.a.URL, err)
 		}
