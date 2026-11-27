@@ -172,18 +172,24 @@ func TestStaleFailureOfGoneDigestIsPruned(t *testing.T) {
 	}
 }
 
-// A rollback whose Outcome never reached RecordOutcome is still noticed.
-func TestRollbackWithoutOutcomeIsRemembered(t *testing.T) {
-	dir := t.TempDir()
-	m := manifestOf("app", dataRel("2.0.0"))
-	u := memUpdater(t, dir, m, "1.0.0")
+// rolledBackUpdater applies the 1.0.0 -> 2.0.0 update and rolls it back,
+// leaving the rollback without a recorded Outcome.
+func rolledBackUpdater(t *testing.T) *Updater {
+	t.Helper()
+	u := memUpdater(t, t.TempDir(), manifestOf("app", dataRel("2.0.0")), "1.0.0")
 	p, err := u.Check(bg)
 	must(t, err)
 	must(t, u.Apply(bg, p.Candidate))
 	j, err := u.journal()
 	must(t, err)
 	must(t, j.Rollback(bg))
-	p, err = u.Check(bg)
+	return u
+}
+
+// A rollback whose Outcome never reached RecordOutcome is still noticed.
+func TestRollbackWithoutOutcomeIsRemembered(t *testing.T) {
+	u := rolledBackUpdater(t)
+	p, err := u.Check(bg)
 	must(t, err)
 	if p.Candidate != nil {
 		t.Error("retried at once after a rollback")
@@ -191,17 +197,9 @@ func TestRollbackWithoutOutcomeIsRemembered(t *testing.T) {
 }
 
 func TestInterruptedRollbackIsNotRemembered(t *testing.T) {
-	dir := t.TempDir()
-	m := manifestOf("app", dataRel("2.0.0"))
-	u := memUpdater(t, dir, m, "1.0.0")
-	p, err := u.Check(bg)
-	must(t, err)
-	must(t, u.Apply(bg, p.Candidate))
-	j, err := u.journal()
-	must(t, err)
-	must(t, j.Rollback(bg))
+	u := rolledBackUpdater(t)
 	must(t, u.RecordOutcome(bg, Outcome{Status: StatusRolledBack, Cause: RollbackInterrupted, Previous: "1.0.0", Version: "2.0.0"}))
-	p, err = u.Check(bg)
+	p, err := u.Check(bg)
 	must(t, err)
 	if p.Candidate == nil {
 		t.Error("an interruption closed the edge")
