@@ -56,11 +56,6 @@ linters:
   settings:
     govet:
       enable-all: true
-      disable:
-        # Checked on its own, as fieldalignment; what remains are
-        # pointer-byte reports, for which fields keep their order of
-        # meaning.
-        - fieldalignment
     exhaustive:
       default-signifies-exhaustive: true
     thelper:
@@ -72,6 +67,9 @@ linters:
       require-specific: true
   exclusions:
     rules:
+      - linters:
+          - govet
+        text: "fieldalignment: .* has [0-9]+ leading bytes of pointer data but optimal value is [0-9]+"
       # Tests build errors in place, repeat their case names and unpack
       # fixtures they partly ignore; they open files and run the test
       # binary by path.
