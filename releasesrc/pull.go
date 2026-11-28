@@ -38,6 +38,9 @@ type Result struct {
 	// Version is the fixed or resolved release tag, or the first 12 digits
 	// of Digest when no tag is known.
 	Version string
+	// Tag is the fixed or resolved release tag, or empty when none is
+	// known and Version is a digest prefix.
+	Tag string
 	// URL is the candidate that answered, before redirects.
 	URL string
 	// Unchanged reports that Digest equals HaveDigest: nothing was
@@ -110,7 +113,7 @@ func (s *Source) try(ctx context.Context, a Asset, c candidate) (Result, error) 
 	if err != nil {
 		return Result{}, fmt.Errorf("releasesrc: %s: %w", c.url, err)
 	}
-	r := Result{Name: a.Name, URL: u, Digest: c.digest, Version: c.version}
+	r := Result{Name: a.Name, URL: u, Digest: c.digest, Version: c.version, Tag: c.version}
 	if c.checksumURL != "" {
 		digest, err := s.checksum(ctx, c.checksumURL)
 		if err != nil {

@@ -122,7 +122,7 @@ func TestRelease(t *testing.T) {
 	if len(rs) != 3 || rs[0].Name != "missing" || !errors.Is(rs[0].Err, ErrMetadata) {
 		t.Fatalf("results: %+v", rs)
 	}
-	if r := rs[1]; r.Err != nil || r.Unchanged || string(got.Bytes()) != "good" || r.Digest != sum || r.Version != "v1" || !strings.HasSuffix(r.URL, mirror1) {
+	if r := rs[1]; r.Err != nil || r.Unchanged || string(got.Bytes()) != "good" || r.Digest != sum || r.Version != "v1" || r.Tag != "v1" || !strings.HasSuffix(r.URL, mirror1) {
 		t.Fatalf("mirror result: %+v %q", r, got.Bytes())
 	}
 	if r := rs[2]; r.Err != nil || !r.Unchanged || r.Digest != sum || r.Version != "v1" {
@@ -147,7 +147,7 @@ func TestMirrorsOwnChecksums(t *testing.T) {
 				steps = append(steps, reply{mirror2, secondBody, 200})
 			}
 			r := repository(t, scripted(t, steps...), twoMirrors, Config{}).Pull(t.Context(), []Asset{a})[0]
-			if r.Err != nil || r.Digest != digest(secondBody) || r.Version != digest(secondBody)[:12] || !strings.HasSuffix(r.URL, mirror2) ||
+			if r.Err != nil || r.Digest != digest(secondBody) || r.Version != digest(secondBody)[:12] || r.Tag != "" || !strings.HasSuffix(r.URL, mirror2) ||
 				r.Unchanged != cached || (!cached && string(got.Bytes()) != secondBody) {
 				t.Fatalf("result: %+v %q", r, got.Bytes())
 			}
