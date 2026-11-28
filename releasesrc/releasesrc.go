@@ -127,9 +127,20 @@ type Config struct {
 	Client *http.Client
 	// TrustClient fetches release metadata, signed manifests and checksum
 	// files over verified HTTPS, even when Client uses different settings.
-	// Nil uses the standard system certificate roots. A supplied client may
-	// set roots, timeouts and redirect policy. Its transport must be nil or a
-	// *http.Transport that uses standard TLS and verifies the requested host.
+	// A supplied client may set roots, timeouts and redirect policy. Its
+	// transport must be nil or a *http.Transport that uses standard TLS and
+	// verifies the requested host.
+	//
+	// When nil, the trust client derives from Client so that an outbound
+	// policy on Client also applies to trust requests. If Client's transport
+	// is a *http.Transport, its clone keeps DialContext, Proxy, timeouts and
+	// the TLS roots, and Client.Timeout carries over; certificate
+	// verification is always on, even when Client skips it. Cookies and
+	// Client's redirect policy do not carry over. A Client transport that
+	// cannot be cloned safely (not a *http.Transport, or one with DialTLS,
+	// DialTLSContext, TLSNextProto, cleartext HTTP/2 or a ServerName
+	// override) is an error: set TrustClient. A Client without a transport
+	// yields the standard system certificate roots and default dialer.
 	TrustClient *http.Client
 	// OnArtifactURL may replace each candidate URL in Open and Pull.
 	// Return the original URL to keep it, or an error to reject that
@@ -232,7 +243,7 @@ func newSource(c Config) (*Source, error) {
 	case c.Manifest != "" && !validName(c.Manifest):
 		return nil, fmt.Errorf("%w: manifest name %q", ErrInvalid, c.Manifest)
 	}
-	trusted, err := newTrustClient(c.TrustClient)
+	trusted, err := newTrustClient(c.TrustClient, c.Client)
 	if err != nil {
 		return nil, err
 	}

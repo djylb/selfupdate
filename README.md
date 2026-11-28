@@ -367,6 +367,17 @@ checksums always use verified HTTPS, with system certificate roots by
 default. Set `Config.TrustClient` to configure roots, timeouts or redirects
 independently. It accepts the standard HTTP transport with certificate
 verification enabled for the requested host. Redirects must use HTTPS.
+
+Without `TrustClient`, the trust client derives from `Config.Client`, so an
+outbound policy on `Client` (custom dialer, proxy, timeouts, roots) also
+binds checksum and metadata requests. The `*http.Transport` is cloned and
+`Client.Timeout` carries over; certificate verification is always on, even
+if `Client` sets `InsecureSkipVerify`. Cookies and `Client`'s redirect policy
+do not carry over. A `Client` transport that is not a `*http.Transport`, or
+that sets `DialTLS`, `DialTLSContext`, `TLSNextProto`, cleartext HTTP/2 or a
+`ServerName` override, cannot be derived: construction fails with a
+`FieldError` for `TrustClient`, and you must supply one. A `Client` without a
+transport uses the system roots and a default dialer.
 When using the browser's HTTP backend, the browser supplies the trust
 store and redirects for trust requests are rejected.
 

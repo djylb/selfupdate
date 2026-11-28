@@ -1,15 +1,18 @@
 package releasesrc
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestTrustClientRejectsInsecureConfiguration(t *testing.T) {
@@ -32,7 +35,7 @@ func TestTrustClientRejectsInsecureConfiguration(t *testing.T) {
 }
 
 func TestTrustClientRejectsPlainHTTP(t *testing.T) {
-	s, err := Direct(Templates{File: "http://files.example/{file}", SHA256: "http://files.example/{file}.sum"}, Config{Client: scripted(t)})
+	s, err := Direct(Templates{File: "http://files.example/{file}", SHA256: "http://files.example/{file}.sum"}, Config{Client: scripted(t), TrustClient: &http.Client{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +75,7 @@ func TestTrustClientSeparatesMirrorChecksumAndMetadata(t *testing.T) {
 	a, got := asset(fileName)
 	// Both untrusted requests fail before reaching either the mirror or the
 	// artifact client. The artifact client could supply a matching fake pair.
-	s, err := Release(testRepo, e, Config{Client: scripted(t)})
+	s, err := Release(testRepo, e, Config{Client: scripted(t), TrustClient: &http.Client{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,5 +155,108 @@ func TestTrustClientRedirects(t *testing.T) {
 				t.Fatalf("redirect downgrade: %+v", r)
 			}
 		})
+	}
+}
+
+func TestDerivedTrustClientUsesArtifactDialer(t *testing.T) {
+	var dialed []string
+	policy := &http.Transport{
+		DialContext: func(_ context.Context, _, addr string) (net.Conn, error) {
+			dialed = append(dialed, addr)
+			return nil, errors.New("blocked by outbound policy")
+		},
+	}
+	s, err := Direct(Templates{File: "https://files.example/{file}", SHA256: "https://sums.example/{file}.sum"},
+		Config{Client: &http.Client{Transport: policy, Timeout: 7 * time.Second}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.trustClient.Timeout != 7*time.Second {
+		t.Fatalf("derived timeout: %v", s.trustClient.Timeout)
+	}
+	a, _ := asset(fileName)
+	if r := s.Pull(t.Context(), []Asset{a})[0]; r.Err == nil {
+		t.Fatalf("pull reached a blocked address: %+v", r)
+	}
+	if len(dialed) != 1 || dialed[0] != "sums.example:443" {
+		t.Fatalf("trust request did not use the artifact dialer: %v", dialed)
+	}
+}
+
+func TestDerivedTrustClientAlwaysVerifies(t *testing.T) {
+	switch runtime.GOOS {
+	case "js", "wasip1", "plan9":
+		t.Skip("requires a local TLS listener")
+	}
+	var requests atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if strings.HasSuffix(r.URL.Path, ".sum") {
+			_, _ = fmt.Fprintln(w, digest("good"))
+			return
+		}
+		_, _ = w.Write([]byte("good"))
+	}))
+	defer server.Close()
+	templates := Templates{File: server.URL + "/{file}", SHA256: server.URL + "/{file}.sum"}
+	t.Run("artifact client skips verification", func(t *testing.T) {
+		insecure := new(tls.Config)
+		insecure.InsecureSkipVerify = true
+		skip := &http.Transport{TLSClientConfig: insecure}
+		s, err := Direct(templates, Config{Client: &http.Client{Transport: skip}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, _ := asset(fileName)
+		if r := s.Pull(t.Context(), []Asset{a})[0]; r.Err == nil || !strings.Contains(r.Err.Error(), "certificate") {
+			t.Fatalf("trust request skipped verification: %+v", r)
+		}
+		if requests.Load() != 0 {
+			t.Fatalf("trust endpoint reached without verification")
+		}
+		if !skip.TLSClientConfig.InsecureSkipVerify {
+			t.Fatal("the artifact client's transport was modified")
+		}
+	})
+	t.Run("roots carry over", func(t *testing.T) {
+		s, err := Direct(templates, Config{Client: server.Client()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, got := asset(fileName)
+		if r := s.Pull(t.Context(), []Asset{a})[0]; r.Err != nil || string(got.Bytes()) != "good" {
+			t.Fatalf("derived client lost the artifact roots: %+v", r)
+		}
+	})
+}
+
+func TestDerivedTrustClientRejectsUnsafeTransport(t *testing.T) {
+	for name, tr := range map[string]http.RoundTripper{
+		"custom":     transport(nil),
+		"wrong name": &http.Transport{TLSClientConfig: &tls.Config{ServerName: "elsewhere.example"}},
+		"TLS dialer": &http.Transport{DialTLSContext: func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("unused") }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := Direct(Templates{File: "https://files.example/{file}", SHA256: "https://files.example/{file}.sum"},
+				Config{Client: &http.Client{Transport: tr}})
+			var field *FieldError
+			if !errors.Is(err, ErrInvalid) || !errors.As(err, &field) || field.Field != "TrustClient" {
+				t.Fatalf("derived trust client: %v", err)
+			}
+		})
+	}
+}
+
+func TestTrustClientDefaultsWithoutTransport(t *testing.T) {
+	if runtime.GOOS == "js" {
+		t.Skip("the browser supplies the transport")
+	}
+	s, err := Direct(Templates{File: "https://files.example/{file}", SHA256: "https://files.example/{file}.sum"},
+		Config{Client: &http.Client{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tt, ok := s.trustClient.Transport.(trustTransport); !ok || tt.Transport != defaultTrustTransport {
+		t.Fatalf("trust transport: %#v", s.trustClient.Transport)
 	}
 }

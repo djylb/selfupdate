@@ -78,7 +78,7 @@ func digest(s string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))
 
 func repository(t *testing.T, client *http.Client, mirrors []string, c Config) *Source {
 	t.Helper()
-	c.Client = client
+	c.Client, c.TrustClient = client, &http.Client{}
 	s, err := Release(testRepo, Endpoints{Mirrors: mirrors}, c)
 	if err != nil {
 		t.Fatal(err)
@@ -89,7 +89,7 @@ func repository(t *testing.T, client *http.Client, mirrors []string, c Config) *
 
 func direct(t *testing.T, client *http.Client, sum string, c Config) *Source {
 	t.Helper()
-	c.Client = client
+	c.Client, c.TrustClient = client, &http.Client{}
 	s, err := Direct(Templates{File: "https://files.test/{file}", SHA256: sum}, c)
 	if err != nil {
 		t.Fatal(err)
@@ -220,7 +220,7 @@ func TestEscapingAndEmptyFile(t *testing.T) {
 
 func TestInvalidConfig(t *testing.T) {
 	client := scripted(t)
-	ok := Config{Client: client}
+	ok := Config{Client: client, TrustClient: &http.Client{}}
 	for name, err := range map[string]error{
 		"no client": func() error {
 			_, err := Release(testRepo, Endpoints{}, Config{})
@@ -444,7 +444,8 @@ func TestFixedTagRewrite(t *testing.T) {
 	trust := scripted(t, reply{manifest, "signed", http.StatusOK}, reply{pin, meta, http.StatusOK})
 	files := scripted(t, reply{target, "", http.StatusNotFound}, reply{"/fixed/v1%2Fbeta/file", "good", http.StatusOK})
 	s, err := Release(testRepo, Endpoints{Tag: tag, Mirrors: []string{mirror}}, Config{
-		Client: files,
+		Client:      files,
+		TrustClient: &http.Client{},
 		OnArtifactURL: func(source ArtifactSource, rawURL string) (string, error) {
 			if source.Tag != tag {
 				t.Errorf("hook tag: %q", source.Tag)
@@ -468,14 +469,14 @@ func TestFixedTagRewrite(t *testing.T) {
 		t.Fatalf("fixed release: %+v, %q", r, got.Bytes())
 	}
 	t.Run("invalid tag", func(t *testing.T) {
-		_, err := Release(testRepo, Endpoints{Tag: ".."}, Config{Client: scripted(t)})
+		_, err := Release(testRepo, Endpoints{Tag: ".."}, Config{Client: scripted(t), TrustClient: &http.Client{}})
 		var field *FieldError
 		if !errors.Is(err, ErrInvalid) || !errors.As(err, &field) || field.Field != "Tag" {
 			t.Fatalf("invalid release tag: %v", err)
 		}
 	})
 	t.Run("mismatched tag", func(t *testing.T) {
-		s, err := Release(testRepo, Endpoints{Tag: tag, Mirrors: []string{}}, Config{Client: scripted(t)})
+		s, err := Release(testRepo, Endpoints{Tag: tag, Mirrors: []string{}}, Config{Client: scripted(t), TrustClient: &http.Client{}})
 		if err != nil {
 			t.Fatal(err)
 		}

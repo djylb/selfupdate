@@ -40,31 +40,31 @@ func (t trustTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return t.Transport.RoundTrip(r)
 }
 
-func newTrustClient(client *http.Client) (*http.Client, error) {
+// newTrustClient builds the client for metadata, manifests and checksums.
+//
+// A supplied trust client is used as configured. Without one, the trust
+// client derives from the artifact client so that its dialer, proxy and
+// timeouts also bound trust requests; see [Config.TrustClient].
+func newTrustClient(trust, artifact *http.Client) (*http.Client, error) {
 	var trusted http.Client
-	if client != nil {
-		trusted = *client
-	}
 	t := defaultTrustTransport
-	if trusted.Transport != nil {
-		configured, ok := trusted.Transport.(*http.Transport)
-		if !ok || configured == nil {
-			return nil, &FieldError{Field: "TrustClient", Err: errors.New("requires a standard HTTP transport")}
+	switch {
+	case trust != nil:
+		trusted = *trust
+	case artifact != nil:
+		trusted.Timeout = artifact.Timeout
+	}
+	source, derive := trusted.Transport, false
+	if trust == nil && artifact != nil {
+		source, derive = artifact.Transport, true
+	}
+	if source != nil {
+		var err error
+		if t, err = trustTransportFrom(source, derive); err != nil {
+			return nil, err
 		}
-		// Clone excludes registered alternate schemes and separates
-		// transport configuration and connection pools from the caller.
-		t = configured.Clone()
-		cfg := t.TLSClientConfig
-		// The legacy hook can establish TLS without verifying the peer.
-		//lint:ignore SA1019 Detect the legacy TLS dialer to reject it.
-		//goland:noinspection GoDeprecation
-		legacyDialTLS := t.DialTLS != nil //nolint:staticcheck // The legacy field can bypass verification.
-		if legacyDialTLS || t.DialTLSContext != nil || len(t.TLSNextProto) != 0 ||
-			(cfg != nil && (cfg.InsecureSkipVerify || cfg.ServerName != "")) ||
-			(t.Protocols != nil && t.Protocols.UnencryptedHTTP2()) {
-			return nil, &FieldError{Field: "TrustClient", Err: errors.New("must use standard TLS and verify the requested host")}
-		}
-	} else if runtime.GOOS == "js" {
+	}
+	if t == defaultTrustTransport && runtime.GOOS == "js" {
 		// Let the browser perform certificate verification with its trust
 		// store when using the Fetch API.
 		t = new(http.Transport)
@@ -84,4 +84,35 @@ func newTrustClient(client *http.Client) (*http.Client, error) {
 		return nil
 	}
 	return &trusted, nil
+}
+
+// trustTransportFrom returns a private copy of rt for trust requests. With
+// derive set, rt belongs to the artifact client, which may skip verification:
+// the copy keeps its dialer, proxy and timeouts but always verifies the peer.
+func trustTransportFrom(rt http.RoundTripper, derive bool) (*http.Transport, error) {
+	hint := ""
+	if derive {
+		hint = "; Client cannot seed it, so set TrustClient explicitly"
+	}
+	configured, ok := rt.(*http.Transport)
+	if !ok || configured == nil {
+		return nil, &FieldError{Field: "TrustClient", Err: errors.New("requires a standard HTTP transport" + hint)}
+	}
+	// Clone excludes registered alternate schemes and separates
+	// transport configuration and connection pools from the caller.
+	t := configured.Clone()
+	cfg := t.TLSClientConfig
+	if derive && cfg != nil && cfg.InsecureSkipVerify {
+		cfg.InsecureSkipVerify = false
+	}
+	// The legacy hook can establish TLS without verifying the peer.
+	//lint:ignore SA1019 Detect the legacy TLS dialer to reject it.
+	//goland:noinspection GoDeprecation
+	legacyDialTLS := t.DialTLS != nil //nolint:staticcheck // The legacy field can bypass verification.
+	if legacyDialTLS || t.DialTLSContext != nil || len(t.TLSNextProto) != 0 ||
+		(cfg != nil && (cfg.InsecureSkipVerify || cfg.ServerName != "")) ||
+		(t.Protocols != nil && t.Protocols.UnencryptedHTTP2()) {
+		return nil, &FieldError{Field: "TrustClient", Err: errors.New("must use standard TLS and verify the requested host" + hint)}
+	}
+	return t, nil
 }
