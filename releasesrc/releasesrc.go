@@ -1,7 +1,7 @@
 // Package releasesrc finds release files on a release site, its checksum
 // files and its mirrors, and fetches them for [selfupdate].
 //
-// A [Source] is made by [Release], for the latest release of a repository,
+// A [Source] is made by [Release], for the latest or a fixed release of a repository,
 // or by [Direct], for URL templates of a file and of its checksum file. It
 // serves two kinds of trust:
 //
@@ -14,9 +14,10 @@
 //     the release site or a mirror can change both a file and its digest,
 //     and nothing stops an older release from being served again.
 //
-// The release API is the GitHub REST format: GET
-// {API}/repos/{owner}/{name}/releases/latest answers with "tag_name" and
-// "assets", each with "name", "size" and a "sha256:<hex>" "digest". Files
+// The release API uses a REST format: GET
+// {API}/repos/{owner}/{name}/releases/latest or /releases/tags/{tag}
+// answers with "tag_name" and "assets", each with "name", "size" and a
+// "sha256:<hex>" "digest". Files
 // are downloaded from {Download}/{owner}/{name}/releases/download/{tag}/{file}.
 // Downloads use the resumption, size bound and digest checks of
 // [selfupdate.DownloadTo].
@@ -32,6 +33,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 
 	"github.com/djylb/selfupdate"
@@ -47,7 +49,24 @@ var (
 	ErrMetadata = errors.New("releasesrc: invalid published metadata")
 )
 
+// FieldError identifies an invalid configuration field and its cause.
+// It matches [ErrInvalid] through errors.Is.
+type FieldError struct {
+	Err   error
+	Field string
+}
+
+func (e *FieldError) Error() string {
+	return fmt.Sprintf("%s: %s: %v", ErrInvalid, e.Field, e.Err)
+}
+
+func (e *FieldError) Unwrap() error { return e.Err }
+
+// Is reports whether target is [ErrInvalid].
+func (e *FieldError) Is(target error) bool { return target == ErrInvalid }
+
 const (
+	httpsScheme     = "https"
 	defaultAPI      = "https://api.github.com"
 	defaultDownload = "https://github.com"
 	defaultManifest = "manifest.json"
@@ -66,20 +85,21 @@ var defaultMirrors = []string{
 
 // Endpoints locates the release site of a [Release] source.
 type Endpoints struct {
-	// API is the base of the release API; empty means
-	// "https://api.github.com".
+	// API is the base of the release API; empty selects the default
+	// release API.
 	API string
-	// Download is the base of the download site; empty means
-	// "https://github.com".
+	// Download is the base of the download site; empty selects the
+	// default download site.
 	Download string
 	// Mirrors lists mirror URL templates, tried in order after the
 	// download site. {repo} stands for owner/name and {file} for the file
-	// name. A mirror's checksum file is the mirrored file's URL with
-	// ".sha256sum" appended. Nil means
-	// "https://cdn.jsdelivr.net/gh/{repo}@release/{file}" and
-	// "https://fastly.jsdelivr.net/gh/{repo}@release/{file}"; an empty,
-	// non-nil slice means no mirrors.
+	// name. With Tag set, {tag} stands for the escaped tag; use a
+	// tag-pinned mirror when specifying your own templates. The checksum
+	// URL is the file URL with ".sha256sum" appended. Nil uses the default
+	// mirrors; an empty, non-nil slice disables fallback.
 	Mirrors []string
+	// Tag selects a fixed release. The empty string selects the latest.
+	Tag string
 }
 
 // Templates are the URL templates of a [Direct] source. In both, {file}
@@ -92,11 +112,30 @@ type Templates struct {
 	SHA256 string
 }
 
+// ArtifactSource describes the candidate passed to Config.OnArtifactURL.
+type ArtifactSource struct {
+	// Mirror is the configured mirror template, or empty for the primary
+	// candidate of either a Release or a Direct source.
+	Mirror string
+	// Tag is the fixed or resolved release tag, when known.
+	Tag string
+}
+
 // Config holds what both kinds of source share.
 type Config struct {
-	// Client sends every request; it is required. Its transport,
-	// redirect policy and timeouts apply to all of them.
+	// Client downloads artifacts. It is required.
 	Client *http.Client
+	// TrustClient fetches release metadata, signed manifests and checksum
+	// files over verified HTTPS, even when Client uses different settings.
+	// Nil uses the standard system certificate roots. A supplied client may
+	// set roots, timeouts and redirect policy. Its transport must be nil or a
+	// *http.Transport that uses standard TLS and verifies the requested host.
+	TrustClient *http.Client
+	// OnArtifactURL may replace each candidate URL in Open and Pull.
+	// Return the original URL to keep it, or an error to reject that
+	// candidate. Metadata and checksum URLs are independent of the hook.
+	// Concurrent use of the Source requires a concurrency-safe hook.
+	OnArtifactURL func(source ArtifactSource, rawURL string) (string, error)
 	// Manifest is the file name of the signed manifest [Source.Fetch]
 	// returns; empty means "manifest.json".
 	Manifest string
@@ -110,16 +149,17 @@ type Config struct {
 // Source is a release source; see the package documentation. It is
 // immutable and safe for concurrent use.
 type Source struct {
-	client                *http.Client
+	client, trustClient   *http.Client
+	rewrite               func(ArtifactSource, string) (string, error)
 	manifest, repo        string
-	api, download         string // Release
+	api, download, tag    string // Release
 	file, sum             string // Direct
 	mirrors               []string
 	metaLimit, checkLimit int64
 }
 
-// Release returns a source for the latest release of the repository repo,
-// written owner/name.
+// Release returns a source for the repository repo, written owner/name.
+// Endpoints.Tag selects a fixed release.
 func Release(repo string, e Endpoints, c Config) (*Source, error) {
 	s, err := newSource(c)
 	if err != nil {
@@ -129,6 +169,10 @@ func Release(repo string, e Endpoints, c Config) (*Source, error) {
 	if !ok || !validName(owner) || !validName(name) {
 		return nil, fmt.Errorf("%w: repository %q", ErrInvalid, repo)
 	}
+	if e.Tag == "." || e.Tag == ".." || strings.ContainsAny(e.Tag, "\\\r\n\x00") {
+		return nil, &FieldError{Field: "Tag", Err: fmt.Errorf("invalid release tag %q", e.Tag)}
+	}
+	s.tag = e.Tag
 	s.repo = url.PathEscape(owner) + "/" + url.PathEscape(name)
 	s.api = strings.TrimRight(cmp.Or(e.API, defaultAPI), "/")
 	s.download = strings.TrimRight(cmp.Or(e.Download, defaultDownload), "/")
@@ -137,6 +181,11 @@ func Release(repo string, e Endpoints, c Config) (*Source, error) {
 		s.mirrors = defaultMirrors
 	}
 	s.mirrors = append([]string(nil), s.mirrors...)
+	if e.Mirrors == nil && s.tag != "" {
+		for i, m := range s.mirrors {
+			s.mirrors[i] = strings.Replace(m, "@release/", "@{tag}/", 1)
+		}
+	}
 	for _, base := range []string{s.api, s.download} {
 		if err := checkURL(base, true); err != nil {
 			return nil, err
@@ -145,6 +194,9 @@ func Release(repo string, e Endpoints, c Config) (*Source, error) {
 	for _, m := range s.mirrors {
 		if !strings.Contains(m, "{file}") {
 			return nil, fmt.Errorf("%w: mirror %q without {file}", ErrInvalid, m)
+		}
+		if strings.Contains(m, "{tag}") && s.tag == "" {
+			return nil, fmt.Errorf("%w: mirror %q needs a fixed tag", ErrInvalid, m)
 		}
 		if err := checkURL(s.mirror(m, "f"), false); err != nil {
 			return nil, err
@@ -180,21 +232,27 @@ func newSource(c Config) (*Source, error) {
 	case c.Manifest != "" && !validName(c.Manifest):
 		return nil, fmt.Errorf("%w: manifest name %q", ErrInvalid, c.Manifest)
 	}
+	trusted, err := newTrustClient(c.TrustClient)
+	if err != nil {
+		return nil, err
+	}
 	return &Source{
-		client:     c.Client,
-		manifest:   cmp.Or(c.Manifest, defaultManifest),
-		metaLimit:  cmp.Or(c.MetadataLimit, defaultMetadataLimit),
-		checkLimit: cmp.Or(c.ChecksumLimit, defaultChecksumLimit),
+		client:      c.Client,
+		trustClient: trusted,
+		rewrite:     c.OnArtifactURL,
+		manifest:    cmp.Or(c.Manifest, defaultManifest),
+		metaLimit:   cmp.Or(c.MetadataLimit, defaultMetadataLimit),
+		checkLimit:  cmp.Or(c.ChecksumLimit, defaultChecksumLimit),
 	}, nil
 }
 
-// Fetch implements [selfupdate.Source]: it returns the manifest file of the
-// latest release, from the download site or else a mirror, or of the
-// File template.
+// Fetch implements [selfupdate.Source]. It returns the signed manifest
+// from the selected release's download site or mirrors, or from the File
+// template of a Direct source.
 func (s *Source) Fetch(ctx context.Context) ([]byte, error) {
 	var errs []error
-	for _, u := range s.latest(s.manifest) {
-		b, err := s.get(ctx, u, s.metaLimit)
+	for _, c := range s.fileURLs(s.manifest, "") {
+		b, err := s.get(ctx, c.url, s.metaLimit)
 		if err == nil {
 			return b, nil
 		}
@@ -206,27 +264,38 @@ func (s *Source) Fetch(ctx context.Context) ([]byte, error) {
 	return nil, errors.Join(errs...)
 }
 
-// Open implements [selfupdate.Source]. An artifact URL that is a plain file
-// name is a file of the latest release, tried on the download site and
-// then the mirrors, or a file of the File template; an absolute http or
-// https URL is used as it is.
+// Open implements [selfupdate.Source]. A plain file name is looked up at
+// the selected release's download site and then its mirrors, or via the
+// File template of a Direct source. An absolute URL is tried first, then
+// the release mirrors in order, using its final path segment when it is a
+// file name. Direct has no mirror fallbacks.
 func (s *Source) Open(ctx context.Context, a selfupdate.Artifact, offset int64) (io.ReadCloser, int64, error) {
-	var urls []string
+	var candidates []candidate
 	switch u, err := url.Parse(a.URL); {
-	case err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "":
-		urls = []string{a.URL}
+	case err == nil && (u.Scheme == "http" || u.Scheme == httpsScheme) && u.Host != "":
+		file, _ := url.PathUnescape(path.Base(u.EscapedPath()))
+		if strings.HasSuffix(u.EscapedPath(), "/") || !validName(file) {
+			file = ""
+		}
+		candidates = s.fileURLs(file, a.URL)
 	case validName(a.URL) && err == nil && u.Scheme == "" && u.Host == "":
-		urls = s.latest(a.URL)
+		candidates = s.fileURLs(a.URL, "")
 	default:
-		return nil, 0, fmt.Errorf("%w: artifact url %q is neither a file name nor an http(s) URL", selfupdate.ErrMalformedManifest, a.URL)
+		return nil, 0, fmt.Errorf("releasesrc: %w: artifact URL %q is neither a file name nor an HTTP(S) URL", selfupdate.ErrMalformedManifest, a.URL)
 	}
 	var errs []error
-	for _, u := range urls {
-		r, start, err := s.http(u).Open(ctx, a, offset)
+	for _, c := range candidates {
+		u, err := s.artifactURL(c)
 		if err == nil {
-			return r, start, nil
+			a.URL = u
+			var r io.ReadCloser
+			var start int64
+			r, start, err = s.http(u).Open(ctx, a, offset)
+			if err == nil {
+				return r, start, nil
+			}
 		}
-		errs = append(errs, fmt.Errorf("releasesrc: %s: %w", u, err))
+		errs = append(errs, fmt.Errorf("releasesrc: %s: %w", c.url, err))
 		if ctx.Err() != nil {
 			break
 		}
@@ -234,32 +303,64 @@ func (s *Source) Open(ctx context.Context, a selfupdate.Artifact, offset int64) 
 	return nil, 0, errors.Join(errs...)
 }
 
-// latest returns the URLs of file in the latest release without asking the
-// release API, or the File URL of a Direct source.
-func (s *Source) latest(file string) []string {
-	if s.repo == "" {
-		return []string{expand(s.file, file)}
+// fileURLs locates a file without reading release metadata. When primary is
+// supplied, it takes the place of the release download site.
+func (s *Source) fileURLs(file, primary string) []candidate {
+	var out []candidate
+	if primary != "" {
+		out = append(out, candidate{url: primary, version: s.tag})
 	}
-	out := []string{s.download + "/" + s.repo + "/releases/latest/download/" + url.PathEscape(file)}
+	if file == "" {
+		return out
+	}
+	if s.repo == "" {
+		if primary == "" {
+			out = append(out, candidate{url: expand(s.file, file)})
+		}
+		return out
+	}
+	if primary == "" {
+		out = append(out, candidate{url: s.downloadURL(file, s.tag), version: s.tag})
+	}
 	for _, m := range s.mirrors {
-		out = append(out, s.mirror(m, file))
+		out = append(out, candidate{url: s.mirror(m, file), mirror: m, version: s.tag})
 	}
 	return out
 }
 
-func (s *Source) mirror(template, file string) string {
-	return strings.ReplaceAll(expand(template, file), "{repo}", s.repo)
+func (s *Source) downloadURL(file, tag string) string {
+	base := s.download + "/" + s.repo + "/releases/"
+	if tag == "" {
+		return base + "latest/download/" + url.PathEscape(file)
+	}
+	return base + "download/" + url.PathEscape(tag) + "/" + url.PathEscape(file)
 }
 
-// http returns an [selfupdate.HTTPSource] for the single URL u.
+func (s *Source) mirror(template, file string) string {
+	template = strings.ReplaceAll(template, "{repo}", s.repo)
+	template = replaceToken(template, "{tag}", s.tag)
+	return expand(template, file)
+}
+
+func (s *Source) artifactURL(c candidate) (string, error) {
+	if s.rewrite == nil {
+		return c.url, nil
+	}
+	rawURL, err := s.rewrite(ArtifactSource{Mirror: c.mirror, Tag: c.version}, c.url)
+	if err != nil {
+		return c.url, err
+	}
+	return rawURL, checkURL(rawURL, false)
+}
+
+// http returns an [selfupdate.HTTPSource] for an artifact URL.
 func (s *Source) http(u string) *selfupdate.HTTPSource {
 	return &selfupdate.HTTPSource{Client: s.client, URL: u}
 }
 
-// get reads u, at most limit bytes.
+// get reads trusted metadata, at most limit bytes.
 func (s *Source) get(ctx context.Context, u string, limit int64) ([]byte, error) {
-	src := s.http(u)
-	src.MaxSize = limit
+	src := selfupdate.HTTPSource{Client: s.trustClient, URL: u, MaxSize: limit}
 	b, err := src.Fetch(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("releasesrc: %s: %w", u, err)
@@ -278,9 +379,13 @@ type release struct {
 	tag    string
 }
 
-// release reads the latest release from the release API.
+// release reads the selected release from the release API.
 func (s *Source) release(ctx context.Context) (*release, error) {
-	endpoint := s.api + "/repos/" + s.repo + "/releases/latest"
+	base := s.api + "/repos/" + s.repo + "/releases/"
+	endpoint := base + "latest"
+	if s.tag != "" {
+		endpoint = base + "tags/" + url.PathEscape(s.tag)
+	}
 	body, err := s.get(ctx, endpoint, s.metaLimit)
 	if err != nil {
 		return nil, err
@@ -294,6 +399,9 @@ func (s *Source) release(ctx context.Context) (*release, error) {
 	}
 	if meta.Tag == "" || meta.Tag == "." || meta.Tag == ".." {
 		return nil, fmt.Errorf("%w: %s: invalid release tag", ErrMetadata, endpoint)
+	}
+	if s.tag != "" && meta.Tag != s.tag {
+		return nil, fmt.Errorf("%w: %s: requested release tag %q, received %q", ErrMetadata, endpoint, s.tag, meta.Tag)
 	}
 	r := &release{tag: meta.Tag, assets: make(map[string]releaseAsset, len(meta.Assets))}
 	for _, a := range meta.Assets {
@@ -322,12 +430,16 @@ func (s *Source) checksum(ctx context.Context, u string) (string, error) {
 }
 
 func expand(template, name string) string {
-	path, query, ok := strings.Cut(template, "?")
-	path = strings.ReplaceAll(path, "{file}", url.PathEscape(name))
+	return replaceToken(template, "{file}", name)
+}
+
+func replaceToken(template, token, value string) string {
+	location, query, ok := strings.Cut(template, "?")
+	location = strings.ReplaceAll(location, token, url.PathEscape(value))
 	if ok {
-		return path + "?" + strings.ReplaceAll(query, "{file}", url.QueryEscape(name))
+		return location + "?" + strings.ReplaceAll(query, token, url.QueryEscape(value))
 	}
-	return path
+	return location
 }
 
 func validName(name string) bool {
@@ -347,7 +459,7 @@ func checkURL(raw string, base bool) error {
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
-	if u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || u.Fragment != "" {
+	if u.Hostname() == "" || (u.Scheme != httpsScheme && u.Scheme != "http") || u.Fragment != "" {
 		return fmt.Errorf("%w: %q is not an absolute HTTP(S) URL without a fragment", ErrInvalid, raw)
 	}
 	if base && (u.ForceQuery || u.RawQuery != "") {

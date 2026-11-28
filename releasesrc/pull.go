@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
 	"strings"
 
 	"github.com/djylb/selfupdate"
@@ -36,8 +35,8 @@ type Result struct {
 	Name string
 	// Digest is the published lowercase hex SHA-256 of the file.
 	Digest string
-	// Version is the release tag, or the first 12 digits of Digest when
-	// the release API could not be read.
+	// Version is the fixed or resolved release tag, or the first 12 digits
+	// of Digest when no tag is known.
 	Version string
 	// URL is the candidate that answered, before redirects.
 	URL string
@@ -47,8 +46,8 @@ type Result struct {
 }
 
 type candidate struct {
-	size                              *int64
-	url, checksumURL, digest, version string
+	size                                      *int64
+	url, checksumURL, digest, version, mirror string
 }
 
 // Pull fetches each asset, pinned by its published SHA-256 digest only
@@ -107,13 +106,18 @@ func (s *Source) pull(ctx context.Context, a Asset, rel *release, relErr error) 
 }
 
 func (s *Source) try(ctx context.Context, a Asset, c candidate) (Result, error) {
-	r := Result{Name: a.Name, URL: c.url, Digest: c.digest, Version: c.version}
+	u, err := s.artifactURL(c)
+	if err != nil {
+		return Result{}, fmt.Errorf("releasesrc: %s: %w", c.url, err)
+	}
+	r := Result{Name: a.Name, URL: u, Digest: c.digest, Version: c.version}
 	if c.checksumURL != "" {
 		digest, err := s.checksum(ctx, c.checksumURL)
 		if err != nil {
 			return Result{}, err
 		}
-		r.Digest, r.Version = digest, digest[:12]
+		r.Digest = digest
+		r.Version = cmp.Or(r.Version, digest[:12])
 	}
 	if strings.EqualFold(a.HaveDigest, r.Digest) {
 		r.Unchanged = true
@@ -121,15 +125,12 @@ func (s *Source) try(ctx context.Context, a Asset, c candidate) (Result, error) 
 	}
 	size := selfupdate.UnknownSize
 	if c.size != nil {
-		if *c.size < 0 {
-			return Result{}, fmt.Errorf("%w: %s: negative file size", ErrMetadata, c.url)
-		}
 		size = *c.size
 	}
-	art := selfupdate.Artifact{Name: a.Name, URL: c.url, SHA256: r.Digest, Size: size, Format: selfupdate.FormatRaw}
+	art := selfupdate.Artifact{Name: a.Name, URL: u, SHA256: r.Digest, Size: size, Format: selfupdate.FormatRaw}
 	o := selfupdate.DownloadOptions{DigestOnly: true, MaxSize: cmp.Or(a.Limit, defaultFileLimit)}
-	if err := selfupdate.DownloadTo(ctx, s.http(c.url), art, a.Dest, o); err != nil {
-		return Result{}, fmt.Errorf("releasesrc: %s: %w", c.url, err)
+	if err := selfupdate.DownloadTo(ctx, s.http(u), art, a.Dest, o); err != nil {
+		return Result{}, fmt.Errorf("releasesrc: %s: %w", u, err)
 	}
 	return r, nil
 }
@@ -139,7 +140,7 @@ func (s *Source) candidates(name string, rel *release) ([]candidate, error) {
 		return []candidate{{url: expand(s.file, name), checksumURL: expand(s.sum, name)}}, nil
 	}
 	var out []candidate
-	var spec candidate
+	spec := candidate{version: s.tag}
 	if rel != nil {
 		a, ok := rel.assets[name]
 		if !ok {
@@ -149,15 +150,18 @@ func (s *Source) candidates(name string, rel *release) ([]candidate, error) {
 		if !ok || !validDigest(sum) {
 			return nil, fmt.Errorf("%w: release %s has no unique SHA-256 digest for %q", ErrMetadata, rel.tag, name)
 		}
+		if a.Size == nil || *a.Size < 0 {
+			return nil, fmt.Errorf("%w: release %s has no valid size for %q", ErrMetadata, rel.tag, name)
+		}
 		spec = candidate{
-			url:    s.download + "/" + s.repo + "/releases/download/" + url.PathEscape(rel.tag) + "/" + url.PathEscape(name),
+			url:    s.downloadURL(name, rel.tag),
 			digest: strings.ToLower(sum), version: rel.tag, size: a.Size,
 		}
 		out = append(out, spec)
 	}
 	for _, m := range s.mirrors {
 		c := spec
-		c.url = s.mirror(m, name)
+		c.url, c.mirror = s.mirror(m, name), m
 		if rel == nil {
 			c.checksumURL = c.url + checksumSuffix
 		}

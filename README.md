@@ -338,25 +338,37 @@ displays.
 
 ## Release sites
 
-The `releasesrc` package reads releases from a site with the GitHub
-Releases API format, its per-file checksum files and mirrors. `Release`
-makes a source for the latest release of a repository and `Direct` one for
-URL templates; `Endpoints` points the first at another API, download site or
-mirror list (the defaults are named in its documentation).
+The `releasesrc` package reads release metadata, per-file checksums and
+artifacts. `Release` selects the latest release by default. Set
+`Endpoints.Tag` for a fixed release and use `{tag}` in custom mirror
+templates to pin them to the same release. `Direct` uses URL templates
+for the file and checksum.
 
-A `releasesrc.Source` is a `Source`: it serves a signed manifest published
-as a release file, and artifacts named by file name, from the download site
-or else the mirrors. `Source.Pull` fetches files pinned only by the digests
-the publisher posts next to them, into any `Dest`, with resumption and a
-size bound, one result per file, and reports a file whose digest is already
-held as `Unchanged`:
+A `releasesrc.Source` serves signed manifests and artifacts. For an absolute
+artifact URL, `Open` tries that URL first, then the configured mirrors in
+order using the URL's last path segment as the file name. Use `Config.OnArtifactURL` to change
+individual artifact candidates, such as pinning one mirror to a tag.
+The hook receives the candidate's mirror template and the release tag
+when known. It leaves manifest, metadata and checksum locations intact.
+
+`Source.Pull` uses the SHA-256 digest published in the release metadata
+or in a checksum file. Downloads resume into any `Dest` with a size
+bound, and a file whose digest is already held is reported as `Unchanged`.
 
 ```go
-src, err := releasesrc.Release("owner/data", releasesrc.Endpoints{}, releasesrc.Config{Client: client})
+src, err := releasesrc.Release("owner/data", releasesrc.Endpoints{Tag: "v1.2.3"}, releasesrc.Config{Client: client})
 ...
 var buf selfupdate.Buffer
 r := src.Pull(ctx, []releasesrc.Asset{{Name: "rules.db", Dest: &buf, HaveDigest: held}})[0]
 ```
+
+`Config.Client` downloads artifacts. Metadata, signed manifests and
+checksums always use verified HTTPS, with system certificate roots by
+default. Set `Config.TrustClient` to configure roots, timeouts or redirects
+independently. It accepts the standard HTTP transport with certificate
+verification enabled for the requested host. Redirects must use HTTPS.
+When using the browser's HTTP backend, the browser supplies the trust
+store and redirects for trust requests are rejected.
 
 Digest-only trust is weaker than a signed manifest: whoever can change the
 release site or a mirror can change both a file and its digest, and nothing
