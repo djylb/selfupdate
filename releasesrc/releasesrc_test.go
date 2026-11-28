@@ -411,7 +411,9 @@ func TestSource(t *testing.T) {
 	if b, err := s.Fetch(t.Context()); err != nil || string(b) != "signed" {
 		t.Fatalf("fetch: %q %v", b, err)
 	}
-	for url, want := range map[string]string{"app.tar.gz": "app", "https://abs.test/abs/app": "abs"} {
+	// In the scripted order: a release file name, then an absolute URL.
+	for _, c := range []struct{ url, want string }{{"app.tar.gz", "app"}, {"https://abs.test/abs/app", "abs"}} {
+		url, want := c.url, c.want
 		r, start, err := s.Open(t.Context(), selfupdate.Artifact{URL: url}, 0)
 		if err != nil || start != 0 {
 			t.Fatalf("open %s: %v", url, err)
