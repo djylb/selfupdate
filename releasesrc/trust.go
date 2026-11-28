@@ -29,6 +29,8 @@ func (t trustTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if r.URL.Scheme != httpsScheme || (r.Host != "" && r.Host != r.URL.Host) {
 		return nil, fmt.Errorf("%w: trust requests require HTTPS and its original authority", ErrInvalid)
 	}
+	// Checking the legacy Dial field detects a caller-provided dialer.
+	//goland:noinspection GoDeprecation
 	if runtime.GOOS == "js" && t.DialContext == nil && t.Dial == nil {
 		// The browser's Fetch API can follow redirects without calling
 		// CheckRedirect. Require a response from the requested origin.
@@ -55,6 +57,7 @@ func newTrustClient(client *http.Client) (*http.Client, error) {
 		cfg := t.TLSClientConfig
 		// The legacy hook can establish TLS without verifying the peer.
 		//lint:ignore SA1019 Detect the legacy TLS dialer to reject it.
+		//goland:noinspection GoDeprecation
 		legacyDialTLS := t.DialTLS != nil //nolint:staticcheck // The legacy field can bypass verification.
 		if legacyDialTLS || t.DialTLSContext != nil || len(t.TLSNextProto) != 0 ||
 			(cfg != nil && (cfg.InsecureSkipVerify || cfg.ServerName != "")) ||
