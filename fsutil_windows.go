@@ -8,13 +8,13 @@ import (
 )
 
 const (
-	errorSharingViolation syscall.Errno = 32
-	errorLockViolation    syscall.Errno = 33
+	errSharingViolation syscall.Errno = 32
+	errLockViolation    syscall.Errno = 33
 )
 
 // transientRenameErrors are the rename failures caused by another
 // process, such as a virus scanner, holding the file open for a moment.
-var transientRenameErrors = []error{syscall.ERROR_ACCESS_DENIED, errorSharingViolation, errorLockViolation}
+var transientRenameErrors = []error{syscall.ERROR_ACCESS_DENIED, errSharingViolation, errLockViolation}
 
 // copyOwner is a no-op: a new file inherits the ACL of its directory.
 func copyOwner(string, fs.FileInfo) error { return nil }

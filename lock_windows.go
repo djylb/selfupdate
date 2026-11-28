@@ -53,13 +53,13 @@ func createShared(p string, access, disposition uint32) (*os.File, error) {
 func tryLockSystem(f *os.File) (bool, error) {
 	err := handleCall(f, func(h uintptr) error {
 		var ol syscall.Overlapped
-		r, _, e := procLockFileEx.Call(h, lockfileExclusiveLock|lockfileFailImmediately, 0, 1, 0, uintptr(unsafe.Pointer(&ol)))
+		r, _, e := procLockFileEx.Call(h, lockfileExclusiveLock|lockfileFailImmediately, 0, 1, 0, uintptr(unsafe.Pointer(&ol))) //nolint:gosec // G103: Win32 calls take pointers to local structures that outlive the call.
 		if r == 0 {
 			return e
 		}
 		return nil
 	})
-	if errors.Is(err, errorLockViolation) {
+	if errors.Is(err, errLockViolation) {
 		return false, nil
 	}
 	return err == nil, err
@@ -68,7 +68,7 @@ func tryLockSystem(f *os.File) (bool, error) {
 func unlockSystem(f *os.File) {
 	_ = handleCall(f, func(h uintptr) error {
 		var ol syscall.Overlapped
-		r, _, e := procUnlockFileEx.Call(h, 0, 1, 0, uintptr(unsafe.Pointer(&ol)))
+		r, _, e := procUnlockFileEx.Call(h, 0, 1, 0, uintptr(unsafe.Pointer(&ol))) //nolint:gosec // G103: Win32 calls take pointers to local structures that outlive the call.
 		if r == 0 {
 			return e
 		}
@@ -98,7 +98,7 @@ func removeLocked(f *os.File, p string) {
 	}
 	_ = handleCall(d, func(h uintptr) error {
 		info := uint32(fileDispositionDelete | fileDispositionPosixSemantics)
-		r, _, e := procSetFileInformationByHandle.Call(h, fileDispositionInfoEx, uintptr(unsafe.Pointer(&info)), unsafe.Sizeof(info))
+		r, _, e := procSetFileInformationByHandle.Call(h, fileDispositionInfoEx, uintptr(unsafe.Pointer(&info)), unsafe.Sizeof(info)) //nolint:gosec // G103: Win32 calls take pointers to local structures that outlive the call.
 		if r == 0 {
 			return e
 		}
