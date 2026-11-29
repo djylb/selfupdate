@@ -110,6 +110,8 @@ type Action struct {
 }
 
 // clone copies what a caller could change through a [Candidate].
+//
+//goland:noinspection GoMixedReceiverTypes
 func (a Artifact) clone() Artifact {
 	c := a
 	c.Requires = slices.Clone(a.Requires)
@@ -174,6 +176,8 @@ type Artifact struct {
 type artifactJSON Artifact
 
 // MarshalJSON combines the architecture and variant and omits inferred kinds.
+//
+//goland:noinspection GoMixedReceiverTypes
 func (a Artifact) MarshalJSON() ([]byte, error) {
 	kind, err := a.resolveKind()
 	if err != nil {
@@ -191,6 +195,8 @@ func (a Artifact) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON decodes an artifact and rejects unknown fields, as
 // [DecodeManifest] does for the rest of the manifest.
+//
+//goland:noinspection GoMixedReceiverTypes
 func (a *Artifact) UnmarshalJSON(data []byte) error {
 	decoded, err := decodeArtifact(data, true)
 	if err == nil {
@@ -229,6 +235,7 @@ func decodeArtifact(data []byte, strict bool) (Artifact, error) {
 	return a, nil
 }
 
+//goland:noinspection GoMixedReceiverTypes
 func (a Artifact) resolveKind() (ArtifactKind, error) {
 	if a.Kind == KindImage && a.Format == FormatUnknown {
 		return KindImage, nil
@@ -248,6 +255,8 @@ func (a Artifact) resolveKind() (ArtifactKind, error) {
 
 // Digest returns the strongest digest the artifact pins, as "sha512:<hex>" or
 // "sha256:<hex>". It identifies the content in failure records.
+//
+//goland:noinspection GoMixedReceiverTypes
 func (a Artifact) Digest() string {
 	if a.SHA512 != "" {
 		return "sha512:" + a.SHA512
@@ -260,6 +269,8 @@ func (a Artifact) Digest() string {
 
 // needs returns the capabilities using the artifact takes, its explicit ones
 // and those implied by its format, digests and action.
+//
+//goland:noinspection GoMixedReceiverTypes
 func (a Artifact) needs() []string {
 	if a.Kind == KindImage {
 		return a.Requires
@@ -292,6 +303,8 @@ func DigestsOf(data []byte) Digests {
 // Check reports whether size and d match the artifact. It also rejects an
 // artifact that pins no digest or no size, so a manifest cannot leave the
 // content open. Only the digests the artifact lists are compared.
+//
+//goland:noinspection GoMixedReceiverTypes
 func (a Artifact) Check(size int64, d Digests) error {
 	if err := a.validate(); err != nil {
 		return err
@@ -301,6 +314,8 @@ func (a Artifact) Check(size int64, d Digests) error {
 
 // compare checks size, unless the artifact's size is unknown, and the
 // digests the artifact lists.
+//
+//goland:noinspection GoMixedReceiverTypes
 func (a Artifact) compare(size int64, d Digests) error {
 	if a.Size != UnknownSize && size != a.Size {
 		return fmt.Errorf("%w: size %d, want %d", ErrDigestMismatch, size, a.Size)
@@ -315,6 +330,8 @@ func (a Artifact) compare(size int64, d Digests) error {
 }
 
 // validate checks an artifact as a manifest must list it.
+//
+//goland:noinspection GoMixedReceiverTypes
 func (a Artifact) validate() error {
 	if a.Size <= 0 {
 		return fmt.Errorf("%w: artifact %s without size", ErrMalformedManifest, a.Name)
@@ -323,6 +340,8 @@ func (a Artifact) validate() error {
 }
 
 // validatePins checks everything but the size.
+//
+//goland:noinspection GoMixedReceiverTypes
 func (a Artifact) validatePins() error {
 	kind, err := a.resolveKind()
 	if err != nil {

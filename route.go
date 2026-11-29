@@ -676,6 +676,7 @@ func (e *engine) edge(u, t *node) (edgeState, []Reason, []string) {
 	return state, held, forced
 }
 
+//goland:noinspection GoMixedReceiverTypes
 func (a Artifact) matches(name string, p Platform) bool {
 	kind, err := a.resolveKind()
 	return err == nil && a.Name == name && (a.OS == "" || a.OS == p.OS) &&
