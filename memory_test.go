@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/djylb/timeshim"
 )
 
 // memSource serves one manifest. Its map makes the type uncomparable, which a
@@ -46,8 +48,8 @@ func memUpdater(t *testing.T, dir string, m *Manifest, current string) *Updater 
 	return &Updater{
 		Sources: []Source{memSource{doc: mustSign(t, m, k), data: memData(m)}},
 		State:   FileState(filepath.Join(dir, "state.json")),
-		Trust:   k.trust(), Product: "app", Name: "app", Current: current, OS: "linux", Arch: "amd64",
-		Now: func() time.Time { return testNow }, Executable: filepath.Join(dir, "app"),
+		Trust:   k.trust(), Product: "app", Name: "app", Current: current, Platform: Platform{OS: "linux", Arch: "amd64"},
+		Clock: timeshim.NewFake(testNow), Executable: filepath.Join(dir, "app"),
 		Journal: Journal{Path: filepath.Join(dir, "journal.json")},
 		Files:   []File{{Target: filepath.Join(dir, "target")}},
 	}

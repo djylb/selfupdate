@@ -409,6 +409,9 @@ func TestSource(t *testing.T) {
 		reply{"/abs/app", "abs", http.StatusOK},
 	), twoMirrors, Config{})
 	var _ selfupdate.Source = s
+	if urls := s.ArtifactURLs(selfupdate.Artifact{URL: "app.tar.gz"}); len(urls) != 3 || !strings.HasSuffix(urls[0], "/releases/latest/download/app.tar.gz") {
+		t.Fatalf("artifact URLs = %v", urls)
+	}
 	if b, err := s.Fetch(t.Context()); err != nil || string(b) != "signed" {
 		t.Fatalf("fetch: %q %v", b, err)
 	}

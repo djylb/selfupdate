@@ -35,6 +35,7 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/ed25519"
@@ -48,12 +49,14 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
 
+	"github.com/djylb/lifecycle/rt"
 	"github.com/djylb/selfupdate"
 )
 
@@ -135,6 +138,7 @@ func artifact(args []string, _ io.Reader, stdout io.Writer) error {
 	flags.StringVar(&a.Name, "name", "", "logical artifact name (required)")
 	flags.StringVar(&a.OS, "os", "", "GOOS, empty for any")
 	flags.StringVar(&a.Arch, "arch", "", "GOARCH, empty for any")
+	flags.StringVar(&a.Variant, "variant", "", "exact architecture variant")
 	flags.StringVar(&a.URL, "url", "", "artifact URL, may be relative to the manifest; default the file name")
 	flags.TextVar(&format, "format", selfupdate.FormatUnknown, "raw, gz, tar, tar.gz or zip; default implied by the file name")
 	flags.Var(&members, "member", "file the archive must hold (repeatable)")
@@ -161,6 +165,10 @@ func artifact(args []string, _ io.Reader, stdout io.Writer) error {
 		return fmt.Errorf("artifact: -format %v, but the name %s implies %v", format, file, implied)
 	}
 	a.Format = format
+	a.Kind = selfupdate.KindArchive
+	if format == selfupdate.FormatRaw {
+		a.Kind = selfupdate.KindFile
+	}
 	if a.URL == "" {
 		a.URL = filepath.Base(file)
 	}
@@ -245,7 +253,7 @@ func addToManifest(path, version, channel, notes string, provides []string, a se
 	}
 	overlaps := func(x, y string) bool { return x == "" || y == "" || x == y }
 	for _, o := range r.Artifacts {
-		if o.Name == a.Name && o.Format == a.Format && overlaps(o.OS, a.OS) && overlaps(o.Arch, a.Arch) {
+		if o.Name == a.Name && o.Format == a.Format && o.Kind == a.Kind && o.Variant == a.Variant && overlaps(o.OS, a.OS) && overlaps(o.Arch, a.Arch) {
 			return fmt.Errorf("artifact: release %s already has a %v artifact %s for %s/%s", r.Version, o.Format, o.Name, o.OS, o.Arch)
 		}
 	}
@@ -495,35 +503,19 @@ func verify(args []string, stdin io.Reader, stdout io.Writer) error {
 	return enc.Encode(opened.Manifest)
 }
 
-// checkArtifacts checks every artifact of m with [selfupdate.Download]:
-// one with a relative URL against its file below dir, one with an
-// absolute URL by fetching it if fetch is set. It refuses to start if
-// any artifact is covered by neither, so a check that passes covers the
-// whole manifest.
+// checkArtifacts checks each file through the local or remote source.
 func checkArtifacts(ctx context.Context, dir string, fetch bool, m *selfupdate.Manifest) error {
-	type job struct {
-		version string
-		a       selfupdate.Artifact
-		src     selfupdate.Source
-	}
-	var (
-		jobs      []job
-		unchecked []string
-		local     = &selfupdate.DirSource{Dir: dir}
-		remote    = &selfupdate.HTTPSource{}
-	)
-	for _, r := range m.Releases {
-		for _, a := range r.Artifacts {
-			u, err := url.Parse(a.URL)
-			absolute := err == nil && (u.Scheme != "" || u.Host != "")
+	var unchecked []string
+	for i := range m.Releases {
+		r := &m.Releases[i]
+		for j := range r.Artifacts {
+			a := &r.Artifacts[j]
 			switch {
-			case absolute && fetch:
-				jobs = append(jobs, job{r.Version, a, remote})
-			case !absolute && dir != "":
-				jobs = append(jobs, job{r.Version, a, local})
-			case absolute:
+			case a.Kind == selfupdate.KindImage:
+				unchecked = append(unchecked, r.Version+" "+a.Image+" (needs a registry source)")
+			case absoluteURL(a.URL) && !fetch:
 				unchecked = append(unchecked, r.Version+" "+a.URL+" (needs -fetch)")
-			default:
+			case !absoluteURL(a.URL) && dir == "":
 				unchecked = append(unchecked, r.Version+" "+a.URL+" (needs -dist)")
 			}
 		}
@@ -531,20 +523,24 @@ func checkArtifacts(ctx context.Context, dir string, fetch bool, m *selfupdate.M
 	if len(unchecked) > 0 {
 		return fmt.Errorf("verify: unchecked artifacts:\n  %s", strings.Join(unchecked, "\n  "))
 	}
-	tmp, err := os.MkdirTemp("", "selfupdate-verify-")
-	if err != nil {
-		return err
+	return selfupdate.VerifyPublished(ctx, m, artifactSources{DirSource: &selfupdate.DirSource{Dir: dir}})
+}
+
+type artifactSources struct {
+	*selfupdate.DirSource
+	remote selfupdate.HTTPSource
+}
+
+func (s artifactSources) Open(ctx context.Context, a selfupdate.Artifact, offset int64) (io.ReadCloser, int64, error) {
+	if absoluteURL(a.URL) {
+		return s.remote.Open(ctx, a, offset)
 	}
-	defer func() { _ = os.RemoveAll(tmp) }()
-	for i, j := range jobs {
-		f, err := selfupdate.Download(ctx, j.src, j.a, filepath.Join(tmp, strconv.Itoa(i)), selfupdate.DownloadOptions{})
-		if err != nil {
-			return fmt.Errorf("verify: release %s, %s: %w", j.version, j.a.URL, err)
-		}
-		_ = f.Close()
-		_ = os.Remove(f.Name())
-	}
-	return nil
+	return s.DirSource.Open(ctx, a, offset)
+}
+
+func absoluteURL(ref string) bool {
+	u, err := url.Parse(ref)
+	return err == nil && (u.Scheme != "" || u.Host != "")
 }
 
 func signFile(args []string, _ io.Reader, stdout io.Writer) error {
@@ -652,14 +648,39 @@ func writeNew(name string, data []byte, mode os.FileMode) (err error) {
 // writeAtomic replaces the file at name with data, so a reader never sees
 // a partial file.
 func writeAtomic(name string, data []byte, mode os.FileMode) error {
-	tmp, err := tempFile(name, data, mode)
+	root, err := rt.OpenOSFS(filepath.Dir(name))
 	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, name); err != nil {
-		return errors.Join(err, os.Remove(tmp))
+	defer func() { _ = root.Close() }()
+	return rt.Publish(outputFS{root}, filepath.Base(name), bytes.NewReader(data), mode)
+}
+
+type outputFS struct{ *rt.OSFS }
+
+//nolint:ireturn // The filesystem interface requires this result type.
+func (f outputFS) Create(name string, mode fs.FileMode) (rt.WriteFileHandle, error) {
+	handle, err := f.OSFS.Create(name, mode)
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	file, ok := handle.(*os.File)
+	if !ok {
+		return nil, errors.Join(fmt.Errorf("selfupdate: cannot set mode of temporary file %s", name), handle.Close(), f.Remove(name))
+	}
+	if err := file.Chmod(mode); err != nil {
+		return nil, errors.Join(err, file.Close(), f.Remove(name))
+	}
+	return file, nil
+}
+
+func (f outputFS) SyncDir(name string) error {
+	switch runtime.GOOS {
+	case "js", "wasip1", "plan9":
+		return nil
+	default:
+		return f.OSFS.SyncDir(name)
+	}
 }
 
 // tempFile writes data, synced, to a new file next to name and returns

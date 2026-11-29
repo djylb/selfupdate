@@ -10,6 +10,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/djylb/timeshim"
 )
 
 type updaterEnv struct {
@@ -39,12 +41,11 @@ func (e *updaterEnv) publish(t *testing.T, m *Manifest) *Updater {
 		Sources:    []Source{&HTTPSource{URL: url}},
 		State:      FileState(filepath.Join(t.TempDir(), "state.json")),
 		Trust:      e.key.trust(),
-		Now:        func() time.Time { return testNow },
+		Clock:      timeshim.NewFake(testNow),
 		Product:    "app",
 		Current:    "1.0.0",
 		Executable: e.exe,
-		OS:         "linux",
-		Arch:       "amd64",
+		Platform:   Platform{OS: "linux", Arch: "amd64"},
 	}
 }
 
@@ -146,10 +147,10 @@ func TestUpdaterRefusals(t *testing.T) {
 		"channel hidden":  {nil, nil, RouteCurrent, manifestOf("app", e.release(t, "2.0.0", "beta"))},
 		"channel granted": {func(u *Updater) { u.Grants = []string{"channel:beta"} }, nil, RouteAvailable, manifestOf("app", e.release(t, "2.0.0", "beta"))},
 		"wrong product":   {nil, ErrWrongProduct, 0, manifestOf("other", e.release(t, "2.0.0", ""))},
-		"wrong platform":  {func(u *Updater) { u.OS = "windows" }, nil, RouteHeld, manifestOf("app", e.release(t, "2.0.0", ""))},
+		"wrong platform":  {func(u *Updater) { u.Platform.OS = "windows" }, nil, RouteHeld, manifestOf("app", e.release(t, "2.0.0", ""))},
 		"untrusted":       {func(u *Updater) { u.Trust = other.trust() }, ErrUnsigned, 0, manifestOf("app", e.release(t, "2.0.0", ""))},
 		"no trust":        {func(u *Updater) { u.Trust = Trust{} }, ErrNoTrustedKeys, 0, manifestOf("app", e.release(t, "2.0.0", ""))},
-		"expired": {func(u *Updater) { u.Now = func() time.Time { return testNow.Add(48 * time.Hour) } }, ErrExpiredManifest, 0,
+		"expired": {func(u *Updater) { u.Clock = timeshim.NewFake(testNow.Add(48 * time.Hour)) }, ErrExpiredManifest, 0,
 			manifestOf("app", e.release(t, "2.0.0", ""))},
 		"too large": {func(u *Updater) { u.MaxArtifactSize = 10 }, ErrTooLarge, 0, manifestOf("app", e.release(t, "2.0.0", ""))},
 		"authorize": {func(u *Updater) {
@@ -294,7 +295,7 @@ func TestUpdaterSharedDownloadDir(t *testing.T) {
 	u := e.publish(t, manifestOf("app", e.release(t, "2.0.0", "")))
 	u.DownloadDir = t.TempDir()
 	c := check(t, u)
-	l, err := lockFile(bg, filepath.Join(u.DownloadDir, "selfupdate-"+downloadKey(c.artifact)+".download.lock"))
+	l, err := lockFile(bg, filepath.Join(u.DownloadDir, "selfupdate-"+downloadKey(c.artifact)+".download.lock"), nil)
 	must(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	if err := u.Apply(ctx, c); !errors.Is(err, context.DeadlineExceeded) {
@@ -410,7 +411,7 @@ func TestUpdaterDirectoryAndDirSource(t *testing.T) {
 	must(t, os.Mkdir(web, 0o755))
 	must(t, os.WriteFile(filepath.Join(web, "index.html"), []byte("old"), 0o644))
 	u := &Updater{
-		Sources: []Source{&DirSource{Dir: media}}, Trust: e.key.trust(), Now: func() time.Time { return testNow },
+		Sources: []Source{&DirSource{Dir: media}}, Trust: e.key.trust(), Clock: timeshim.NewFake(testNow),
 		State:   FileState(filepath.Join(t.TempDir(), "state.json")),
 		Product: "app", Current: "1.0.0", Executable: e.exe,
 		Files: []File{{Member: "app", Target: "app"}, {Member: "web", Target: "web", Dir: true}},

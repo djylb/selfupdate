@@ -235,8 +235,8 @@ func TestManifestValidation(t *testing.T) {
 		t.Errorf("publisher read an unknown field: %v", err)
 	}
 	for name, m := range map[string]*Manifest{
-		"no published":      {Format: 1, Serial: 1, Baseline: []Rule{}, Product: "p", Expires: testNow},
-		"published late":    {Format: 1, Serial: 1, Baseline: []Rule{}, Product: "p", Published: testNow, Expires: testNow},
+		"no published":      {Format: ManifestFormat, Serial: 1, Baseline: []Rule{}, Product: "p", Expires: testNow},
+		"published late":    {Format: ManifestFormat, Serial: 1, Baseline: []Rule{}, Product: "p", Published: testNow, Expires: testNow},
 		"duplicate version": manifestOf("p", Release{Version: "1.0.0"}, Release{Version: "1.0.0+build"}),
 	} {
 		if _, err := SignManifest(m, k.priv); !errors.Is(err, ErrMalformedManifest) {

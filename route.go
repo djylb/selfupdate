@@ -111,6 +111,8 @@ type Rule struct {
 type Query struct {
 	// Current is the running version. Name, OS and Arch select the artifact.
 	Current, Name, OS, Arch string
+	// Variant selects the exact architecture variant.
+	Variant string
 	// Target asks for a specific version instead of the highest.
 	Target string
 	// InstallID places the installation in rollouts; without it only complete
@@ -126,6 +128,8 @@ type Query struct {
 	// LocalRules are the caller's own rules, which can only tighten: a block
 	// or a notice. Anything else makes Resolve fail.
 	LocalRules []Rule
+	// Kind selects the artifact type. Zero accepts the first usable file or archive.
+	Kind ArtifactKind
 }
 
 // RouteStatus says what a [Route] offers.
@@ -672,25 +676,27 @@ func (e *engine) edge(u, t *node) (edgeState, []Reason, []string) {
 	return state, held, forced
 }
 
-func (a *Artifact) matches(name, goos, goarch string) bool {
-	return a.Name == name && (a.OS == "" || a.OS == goos) && (a.Arch == "" || a.Arch == goarch)
+func (a *Artifact) matches(name string, p Platform) bool {
+	return a.Name == name && (a.OS == "" || a.OS == p.OS) &&
+		(a.Arch == "" || a.Arch == p.Arch) && a.Variant == p.Variant &&
+		(a.Kind == p.Kind || (p.Kind == 0 && a.Kind != KindImage))
 }
 
 // selectArtifact returns the first artifact of r for the platform that caps
 // suffices for; found says whether r has one for the platform at all.
-func selectArtifact(r *Release, name, goos, goarch string, caps map[string]bool) (a *Artifact, found bool) {
+func selectArtifact(r *Release, name string, p Platform, caps map[string]bool) (a *Artifact, found bool) {
 	has := func(need []string) bool {
 		return !slices.ContainsFunc(need, func(c string) bool { return !caps[c] })
 	}
 	if !has(r.Requires) {
 		for i := range r.Artifacts {
-			found = found || r.Artifacts[i].matches(name, goos, goarch)
+			found = found || r.Artifacts[i].matches(name, p)
 		}
 		return nil, found
 	}
 	for i := range r.Artifacts {
 		c := &r.Artifacts[i]
-		if !c.matches(name, goos, goarch) {
+		if !c.matches(name, p) {
 			continue
 		}
 		found = true
@@ -705,7 +711,7 @@ func (e *engine) usable(u, t *node) usableState {
 	if t.rel == nil {
 		return usableNo
 	}
-	a, found := selectArtifact(t.rel, e.q.Name, e.q.OS, e.q.Arch, u.caps)
+	a, found := selectArtifact(t.rel, e.q.Name, e.q.platform(), u.caps)
 	switch {
 	case a != nil:
 		return usableYes
@@ -821,7 +827,7 @@ func (r *Route) addOffer(t *node, held []Reason) {
 
 func (e *engine) unusable(t *node) Reason {
 	rs := Reason{Code: reasonNoArtifact, Target: t.v.String(), Kind: ReasonCapability}
-	_, found := selectArtifact(t.rel, e.q.Name, e.q.OS, e.q.Arch, e.nodes[e.cur].caps)
+	_, found := selectArtifact(t.rel, e.q.Name, e.q.platform(), e.nodes[e.cur].caps)
 	if found {
 		rs.Code = reasonMissingCapable
 	}
@@ -925,7 +931,7 @@ func (e *engine) finish(route *Route, next, goal int, maybe, sure []int) {
 	if next >= 0 {
 		t := e.nodes[next]
 		route.Next = t.rel
-		route.Artifact, _ = selectArtifact(t.rel, e.q.Name, e.q.OS, e.q.Arch, cur.caps)
+		route.Artifact, _ = selectArtifact(t.rel, e.q.Name, e.q.platform(), cur.caps)
 		_, _, route.Forced = e.edge(cur, t)
 		route.Status = RouteAvailable
 		route.Path = []Hop{{Version: t.v.String()}}

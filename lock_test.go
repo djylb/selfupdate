@@ -14,6 +14,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/djylb/timeshim"
 )
 
 func canRunChildren() bool {
@@ -27,7 +29,7 @@ func canRunChildren() bool {
 // helperHold takes the lock at path, reports it on stdout and waits to be
 // killed: hold <path>.
 func helperHold(path string) error {
-	l, err := lockFile(bg, path)
+	l, err := lockFile(bg, path, nil)
 	if err != nil {
 		return err
 	}
@@ -57,14 +59,14 @@ func helperTryLock(path string) error {
 
 func TestFileLock(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "x.lock")
-	l, err := lockFile(bg, p)
+	l, err := lockFile(bg, p, nil)
 	must(t, err)
 	if _, err := tryLockFile(bg, p); !errors.Is(err, errLocked) {
 		t.Fatalf("second lock: %v", err)
 	}
 	ctx, cancel := context.WithTimeout(bg, 20*time.Millisecond)
 	defer cancel()
-	if _, err := lockFile(ctx, p); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := lockFile(ctx, p, nil); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("lock wait: %v", err)
 	}
 	l.unlock()
@@ -77,7 +79,7 @@ func TestFileLock(t *testing.T) {
 	var mu sync.Mutex
 	for range 16 {
 		wg.Go(func() {
-			l, err := lockFile(bg, p)
+			l, err := lockFile(bg, p, nil)
 			if err != nil {
 				t.Error(err)
 				return
@@ -133,15 +135,35 @@ func TestLockOfDeadProcess(t *testing.T) {
 		_ = cmd.Wait()
 		t.Fatalf("helper: %q %v", line, err)
 	}
-	ctx, cancel := context.WithTimeout(bg, 50*time.Millisecond)
-	_, err = j.Recover(ctx)
-	cancel()
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("recover under another process's lock: %v", err)
+	clock := timeshim.NewFake(testNow)
+	j.Clock = clock
+	waitCtx, stop := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		_, recoverErr := j.Recover(waitCtx)
+		done <- recoverErr
+	}()
+	waitTimer, stopTimer := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stopTimer()
+	for _, wait := range []int{1, 2, 4, 8, 16, 32, 50, 50} {
+		at := clock.Now().Add(time.Duration(wait) * time.Millisecond)
+		if deadlineErr := clock.WaitDeadline(waitTimer, at); deadlineErr != nil {
+			stop()
+			workerErr := <-done
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			t.Fatalf("timer was not armed: %v (worker: %v)", deadlineErr, workerErr)
+		}
+		clock.AdvanceTo(at)
 	}
+	stop()
+	if recoverErr := <-done; !errors.Is(recoverErr, context.Canceled) {
+		t.Errorf("recover under another process's lock: %v", recoverErr)
+	}
+	j.Clock = nil
 	must(t, cmd.Process.Kill())
 	_ = cmd.Wait()
-	ctx, cancel = context.WithTimeout(bg, time.Minute)
+	ctx, cancel := context.WithTimeout(bg, time.Minute)
 	defer cancel()
 	if out, err := j.Startup(ctx, 1); err != nil || out.Status != StatusPending {
 		t.Fatalf("after holder died: %+v %v", out, err)
@@ -297,7 +319,7 @@ func TestStagedAbortContext(t *testing.T) {
 	s, err := j.Stage(bg, a)
 	must(t, err)
 	must(t, os.WriteFile(s.Paths()[0], []byte("new"), 0o644))
-	l, err := lockFile(bg, j.opLock())
+	l, err := lockFile(bg, j.opLock(), nil)
 	must(t, err)
 	ctx, cancel := context.WithTimeout(bg, 20*time.Millisecond)
 	defer cancel()
@@ -361,7 +383,7 @@ func TestLockFileIdentity(t *testing.T) {
 	}
 	dir := t.TempDir()
 	p, q := filepath.Join(dir, "x.lock"), filepath.Join(dir, "y.lock")
-	l, err := lockFile(bg, p)
+	l, err := lockFile(bg, p, nil)
 	must(t, err)
 	if err = os.Link(p, q); err != nil {
 		l.unlock()

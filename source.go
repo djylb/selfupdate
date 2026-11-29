@@ -226,3 +226,12 @@ func (s *DirSource) open(name string) (*os.File, error) {
 	defer closeQuietly(root)
 	return root.Open(local)
 }
+
+// ArtifactURLs returns the absolute URL HTTPSource uses to open a.
+func (s *HTTPSource) ArtifactURLs(a Artifact) []string {
+	loc, err := s.resolve(a.URL)
+	if err != nil {
+		return nil
+	}
+	return []string{loc}
+}

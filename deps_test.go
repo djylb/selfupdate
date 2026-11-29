@@ -8,7 +8,7 @@ import (
 )
 
 // TestPackageDependencies checks what the README promises: every package,
-// tests included, depends on the standard library alone. The tests may use
+// tests included, depends on the standard library, the injected clock, filesystem and retry primitives. The tests may use
 // the internal leak check.
 func TestPackageDependencies(t *testing.T) {
 	if runtime.GOOS == "js" || runtime.GOOS == "wasip1" {
@@ -56,6 +56,7 @@ func TestPackageDependencies(t *testing.T) {
 				if !ok {
 					t.Errorf("%s depends on %s", pkg, path)
 				}
+			case path == "github.com/djylb/timeshim", path == "github.com/djylb/lifecycle/backoff", path == "github.com/djylb/lifecycle/rt":
 			case std != "true":
 				t.Errorf("%s depends on %s outside the standard library", pkg, path)
 			}

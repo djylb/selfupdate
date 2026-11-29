@@ -79,9 +79,13 @@ func newTestKey(t testing.TB) testKey {
 func (k testKey) trust() Trust { return Trust{Keys: []TrustedKey{{Public: k.pub}}} }
 
 func artifactFor(name, url string, format Format, data []byte) Artifact {
+	kind := KindArchive
+	if format == FormatRaw {
+		kind = KindFile
+	}
 	d := DigestsOf(data)
 	return Artifact{
-		Name: name, URL: url, Format: format, Size: int64(len(data)),
+		Name: name, URL: url, Kind: kind, Format: format, Size: int64(len(data)),
 		SHA256: hex.EncodeToString(d.SHA256[:]), SHA512: hex.EncodeToString(d.SHA512[:]),
 	}
 }

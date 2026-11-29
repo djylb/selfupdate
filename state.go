@@ -11,9 +11,10 @@ import (
 	"io/fs"
 	"maps"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/djylb/timeshim"
 )
 
 // State keeps what an updater must remember between runs. It never holds
@@ -126,7 +127,10 @@ func (d *StateData) Advance(serial uint64, hash [sha256.Size]byte) error {
 	return nil
 }
 
-type fileState struct{ path string }
+type fileState struct {
+	clock timeshim.Clock
+	path  string
+}
 
 // FileState keeps the state in a file. A damaged file counts as a first run,
 // since the worst this can cause is accepting an older manifest once.
@@ -153,7 +157,7 @@ func (s fileState) Load(context.Context) (StateData, error) { return s.read() }
 
 // Update implements [State].
 func (s fileState) Update(ctx context.Context, fn func(*StateData) error) error {
-	l, err := lockFile(ctx, s.path+".lock")
+	l, err := lockFile(ctx, s.path+".lock", s.clock)
 	if err != nil {
 		return err
 	}
@@ -169,14 +173,7 @@ func (s fileState) Update(ctx context.Context, fn func(*StateData) error) error 
 	if err != nil {
 		return err
 	}
-	tmp := s.path + ".tmp"
-	if err := writeSynced(tmp, data); err != nil {
-		return err
-	}
-	if err := (Journal{}).rename(tmp, s.path); err != nil {
-		return errors.Join(err, removeIfExists(tmp))
-	}
-	return syncDir(filepath.Dir(s.path))
+	return (Journal{Clock: s.clock}).publish(s.path, data)
 }
 
 // ensureInstallID draws the identifier on first use, so that a read-only run

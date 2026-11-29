@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/djylb/selfupdate"
 )
@@ -40,7 +41,7 @@ func TestSignAndVerify(t *testing.T) {
 		t.Fatal(err)
 	}
 	manifest := filepath.Join(dir, "manifest.json")
-	if err := os.WriteFile(manifest, []byte(`{"format":1,"baseline":[],"product":"app","published":"0001-01-01T00:00:00Z","expires":"0001-01-01T00:00:00Z","releases":[]}`), 0o644); err != nil {
+	if err := os.WriteFile(manifest, []byte(`{"format":2,"baseline":[],"product":"app","published":"0001-01-01T00:00:00Z","expires":"0001-01-01T00:00:00Z","releases":[]}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	add := []string{"artifact", "-name", "app", "-format", "raw", "-into", manifest, "-version", "1.0.0", bin}
@@ -109,10 +110,10 @@ func TestSignStrict(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, in := range []string{
-		`{"format":1,"baseline":[],"product":"app","releases":[{"version":"1.0.0","chanel":"beta","artifacts":[]}]}`,
-		`{"format":1,"baseline":[],"product":"app","releases":[]}}`,
-		`{"format":1,"product":"app","releases":[]}`,
-		`{"format":1,"baseline":[{"id":"a","effect":"block","to":">=2.0.0-0","unlcok":["force"]}],"product":"app","releases":[]}`,
+		`{"format":2,"baseline":[],"product":"app","releases":[{"version":"1.0.0","chanel":"beta","artifacts":[]}]}`,
+		`{"format":2,"baseline":[],"product":"app","releases":[]}}`,
+		`{"format":2,"product":"app","releases":[]}`,
+		`{"format":2,"baseline":[{"id":"a","effect":"block","to":">=2.0.0-0","unlcok":["force"]}],"product":"app","releases":[]}`,
 		`{"product":"app","product":"x","releases":[]}`,
 	} {
 		if err := run([]string{"sign", "-key", keyFile}, strings.NewReader(in), &out); err == nil {
@@ -123,8 +124,8 @@ func TestSignStrict(t *testing.T) {
 
 // TestLintSimulateRevert drives the publisher's review commands.
 func TestLintSimulateRevert(t *testing.T) {
-	const m = `{"format":1,"serial":9,"baseline":[],"product":"app","published":"2030-01-01T00:00:00Z","expires":"2030-01-02T00:00:00Z",
-	"releases":[{"version":"1.0.0","artifacts":[{"name":"app","url":"a","size":1,"format":"raw","sha256":"` + zero64 + `"}]}]%s}`
+	const m = `{"format":2,"serial":9,"baseline":[],"product":"app","published":"2030-01-01T00:00:00Z","expires":"2030-01-02T00:00:00Z",
+	"releases":[{"version":"1.0.0","artifacts":[{"name":"app","url":"a","size":1,"kind":3,"format":"raw","sha256":"` + zero64 + `"}]}]%s}`
 	var out bytes.Buffer
 	if err := run([]string{"lint"}, strings.NewReader(strings.Replace(m, "%s", "", 1)), &out); err != nil {
 		t.Fatalf("clean manifest: %v\n%s", err, out.String())
@@ -202,11 +203,15 @@ func TestCheckArtifacts(t *testing.T) {
 	defer srv.Close()
 	artifact := func(u string, data []byte) selfupdate.Artifact {
 		d := selfupdate.DigestsOf(data)
-		return selfupdate.Artifact{Name: "app", URL: u, Size: int64(len(data)), Format: selfupdate.FormatRaw,
+		return selfupdate.Artifact{Name: "app", URL: u, Size: int64(len(data)), Format: selfupdate.FormatRaw, Kind: selfupdate.KindFile,
 			SHA256: hex.EncodeToString(d.SHA256[:])}
 	}
 	manifest := func(as ...selfupdate.Artifact) *selfupdate.Manifest {
-		return &selfupdate.Manifest{Releases: []selfupdate.Release{{Version: "1.0.0", Artifacts: as}}}
+		return &selfupdate.Manifest{
+			Format: selfupdate.ManifestFormat, Serial: 1, Product: "app", Baseline: []selfupdate.Rule{},
+			Published: time.Unix(1, 0), Expires: time.Unix(2, 0),
+			Releases: []selfupdate.Release{{Version: "1.0.0", Artifacts: as}},
+		}
 	}
 	mixed := manifest(artifact("app", local), artifact(srv.URL+"/app", remote))
 	if err := checkArtifacts(ctx, dir, true, mixed); err != nil {

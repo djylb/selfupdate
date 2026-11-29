@@ -81,12 +81,14 @@ type RouteRow struct {
 	// From is the source version; Next, Goal, Horizon and Latest come from the
 	// route.
 	From, Next, Goal, Horizon, Latest string
-	// OS, Arch and Name are the platform and artifact.
-	OS, Arch, Name string
+	// OS, Arch, Variant and Name identify the platform and artifact.
+	OS, Arch, Name, Variant string
 	// Grants lists what the caller held.
 	Grants []string
 	// Blocked explains the edge from Goal to Latest.
 	Blocked []Reason
+	// Kind is the artifact type.
+	Kind ArtifactKind
 }
 
 // boundaries lists the versions a set compares with.
@@ -141,13 +143,16 @@ func (m *Manifest) simFroms() []Version {
 	return slices.CompactFunc(vs, func(a, b Version) bool { return a.Compare(b) == 0 })
 }
 
-type simPlatform struct{ os, arch, name string }
+type simPlatform struct {
+	os, arch, name, variant string
+	kind                    ArtifactKind
+}
 
 func (m *Manifest) simPlatforms() []simPlatform {
 	var out []simPlatform
 	for i := range m.Releases {
 		for _, a := range m.Releases[i].Artifacts {
-			p := simPlatform{cmpOr(a.OS, "other"), cmpOr(a.Arch, "other"), a.Name}
+			p := simPlatform{cmpOr(a.OS, "other"), cmpOr(a.Arch, "other"), a.Name, a.Variant, a.Kind}
 			if !slices.Contains(out, p) {
 				out = append(out, p)
 			}
@@ -170,17 +175,29 @@ func (m *Manifest) simPlatforms() []simPlatform {
 			named[factOS][p.os], named[factArch][p.arch], named[factName][p.name] = true, true, true
 		}
 		named[factOS]["other"], named[factArch]["other"] = true, true
+		original := out
 		out = make([]simPlatform, 0, len(named[factOS])*len(named[factArch])*len(named[factName]))
 		for os := range named[factOS] {
 			for arch := range named[factArch] {
 				for name := range named[factName] {
-					out = append(out, simPlatform{os, arch, name})
+					for _, p := range original {
+						entry := simPlatform{os, arch, name, p.variant, p.kind}
+						if !slices.Contains(out, entry) {
+							out = append(out, entry)
+						}
+					}
+					if len(original) == 0 {
+						out = append(out, simPlatform{os: os, arch: arch, name: name})
+					}
 				}
 			}
 		}
 	}
 	slices.SortFunc(out, func(a, b simPlatform) int {
-		return strings.Compare(a.os+"/"+a.arch+"/"+a.name, b.os+"/"+b.arch+"/"+b.name)
+		if c := strings.Compare(a.os+"/"+a.arch+"/"+a.name+"/"+a.variant, b.os+"/"+b.arch+"/"+b.name+"/"+b.variant); c != 0 {
+			return c
+		}
+		return int(a.kind - b.kind)
 	})
 	return out
 }
@@ -305,7 +322,7 @@ func (m *Manifest) Simulate(o SimOptions) ([]RouteRow, Coverage) {
 					}
 					cov.Combinations++
 					rt, err := Resolve(m, Query{
-						Current: from.String(), OS: p.os, Arch: p.arch, Name: p.name,
+						Current: from.String(), OS: p.os, Arch: p.arch, Name: p.name, Variant: p.variant, Kind: p.kind,
 						Facts: facts, Grants: g, Capabilities: o.Capabilities,
 					})
 					if err != nil {
@@ -313,7 +330,7 @@ func (m *Manifest) Simulate(o SimOptions) ([]RouteRow, Coverage) {
 					}
 					row := RouteRow{
 						Facts: facts, From: from.String(), Goal: rt.Goal, Horizon: rt.Horizon, Latest: rt.Latest,
-						OS: p.os, Arch: p.arch, Name: p.name, Grants: g, Blocked: rt.Blocked,
+						OS: p.os, Arch: p.arch, Name: p.name, Variant: p.variant, Kind: p.kind, Grants: g, Blocked: rt.Blocked,
 					}
 					if rt.Next != nil {
 						row.Next = rt.Next.Version
@@ -478,7 +495,7 @@ func (m *Manifest) lintReleases(add lintAdd) {
 		for j := range r.Artifacts {
 			a := &r.Artifacts[j]
 			for _, o := range r.Artifacts[:j] {
-				if o.Name == a.Name && overlaps(o.OS, a.OS) && overlaps(o.Arch, a.Arch) && len(o.Requires) == 0 && o.Format == a.Format {
+				if o.Name == a.Name && o.Kind == a.Kind && o.Variant == a.Variant && overlaps(o.OS, a.OS) && overlaps(o.Arch, a.Arch) && len(o.Requires) == 0 && o.Format == a.Format {
 					add(LintWarn, "shadowed", "release %s: artifact %s is never chosen", r.Version, a.URL)
 				}
 			}
@@ -518,7 +535,7 @@ func (m *Manifest) lintPrevious(add lintAdd, o LintOptions) {
 	newRows, _ := m.Simulate(SimOptions{Capabilities: o.Capabilities, Budget: o.Budget})
 	goals := map[string]string{}
 	key := func(r *RouteRow) string {
-		return r.From + "|" + r.OS + "|" + r.Arch + "|" + r.Name + "|" + strings.Join(r.Grants, ",") + "|" + canonicalJSON(r.Facts)
+		return r.From + "|" + r.OS + "|" + r.Arch + "|" + r.Name + "|" + r.Variant + "|" + fmt.Sprint(r.Kind) + "|" + strings.Join(r.Grants, ",") + "|" + canonicalJSON(r.Facts)
 	}
 	for i := range oldRows {
 		goals[key(&oldRows[i])] = oldRows[i].Goal

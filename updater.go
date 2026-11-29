@@ -12,6 +12,9 @@ import (
 	"runtime"
 	"slices"
 	"time"
+
+	"github.com/djylb/lifecycle/backoff"
+	"github.com/djylb/timeshim"
 )
 
 // Errors returned by [Updater].
@@ -46,9 +49,9 @@ type File struct {
 // describe it; changing them does not change what [Updater.Apply] installs.
 type Candidate struct {
 	// Published is the publication time of the manifest.
-	Published time.Time
-	from      *Updater
-	sourceIdx int
+	Published  time.Time
+	from       *Updater
+	resolution *Resolution
 	// Product, Version and Current identify the release and the version
 	// being replaced.
 	Product, Version, Current string
@@ -139,9 +142,8 @@ type Updater struct {
 	Authorize func(ctx context.Context, c *Candidate) error
 	// Progress observes downloads; may be nil.
 	Progress ProgressFunc
-	// Now returns the current time for expiry checks; nil means
-	// [time.Now].
-	Now func() time.Time
+	// Clock supplies the current time and timers. Nil uses the system clock.
+	Clock timeshim.Clock
 	// FailureBackoff gives the wait after a failure in a row, starting at 1.
 	// Nil means one hour, times four for each repeat, at most seven days.
 	FailureBackoff func(failures int) time.Duration
@@ -168,8 +170,8 @@ type Updater struct {
 	// Current is the running version. Required: without it no release
 	// can be judged newer.
 	Current string
-	// OS and Arch select the artifact; empty means the running system.
-	OS, Arch string
+	// Platform selects the artifact. Empty OS and Arch use the running system.
+	Platform Platform
 	// Executable is the program file; empty means [os.Executable] with
 	// symlinks resolved.
 	Executable string
@@ -227,21 +229,18 @@ type Updater struct {
 }
 
 func (u *Updater) now() time.Time {
-	if u.Now != nil {
-		return u.Now()
-	}
-	return time.Now()
+	return timeshim.Or(u.Clock).Now()
 }
 
-func (u *Updater) platform() (string, string) {
-	goos, goarch := u.OS, u.Arch
-	if goos == "" {
-		goos = runtime.GOOS
+func (u *Updater) platform() Platform {
+	p := u.Platform
+	if p.OS == "" {
+		p.OS = runtime.GOOS
 	}
-	if goarch == "" {
-		goarch = runtime.GOARCH
+	if p.Arch == "" {
+		p.Arch = runtime.GOARCH
 	}
-	return goos, goarch
+	return p
 }
 
 func (u *Updater) name() string {
@@ -254,6 +253,9 @@ func (u *Updater) name() string {
 // journal resolves the journal the updater records in.
 func (u *Updater) journal() (Journal, error) {
 	j := u.Journal
+	if j.Clock == nil {
+		j.Clock = u.Clock
+	}
 	if j.Path != "" {
 		return j, nil
 	}
@@ -276,62 +278,20 @@ func (u *Updater) state() (State, error) {
 	if err != nil {
 		return nil, err
 	}
-	return FileState(defaultStatePath(j)), nil
+	return fileState{path: defaultStatePath(j), clock: u.Clock}, nil
 }
 
-// fetched is a manifest accepted from a source.
-type fetched struct {
-	opened *Opened
-	data   StateData
-	source int
-}
-
-// fetch takes the manifest from the first source that gives an acceptable one.
-func (u *Updater) fetch(ctx context.Context, plan *Plan) (*fetched, error) {
-	var errs []error
-	for i, src := range u.Sources {
-		f, err := u.fetchFrom(ctx, src, plan)
-		if err == nil {
-			f.source = i
-			return f, nil
-		}
-		if ctx.Err() != nil {
-			return nil, err
-		}
-		errs = append(errs, err)
-	}
-	return nil, errors.Join(errs...)
-}
-
-func (u *Updater) fetchFrom(ctx context.Context, src Source, plan *Plan) (*fetched, error) {
-	raw, err := src.Fetch(ctx)
-	if err != nil {
-		return nil, err
-	}
-	opened, err := OpenManifest(raw, u.Trust, u.now())
-	if err != nil {
-		return nil, err
-	}
+// fetchState advances replay protection and loads routing state for a
+// manifest accepted by the resolver.
+func (u *Updater) fetchState(ctx context.Context, opened *Opened, plan *Plan) (StateData, error) {
 	m := opened.Manifest
-	if m.Product != u.Product {
-		return nil, fmt.Errorf("%w: %q", ErrWrongProduct, m.Product)
-	}
-	caps := toSet(u.capabilities(), LibraryCapabilities())
-	for _, c := range m.Requires {
-		if !caps[c] {
-			return nil, fmt.Errorf("%w: %s", ErrUnsupportedManifest, c)
-		}
-	}
-	if m.Serial < u.MinSerial && !u.InsecureAcceptStale {
-		return nil, fmt.Errorf("%w: serial %d, below %d", ErrStaleManifest, m.Serial, u.MinSerial)
-	}
-	f := &fetched{opened: opened}
+	var state StateData
 	st, err := u.state()
 	if err != nil {
-		return nil, err
+		return state, err
 	}
 	if st == nil {
-		return f, nil
+		return state, nil
 	}
 	// A manifest that was not signed is no evidence of anything: never let it
 	// move what later manifests are compared with.
@@ -342,27 +302,27 @@ func (u *Updater) fetchFrom(ctx context.Context, src Source, plan *Plan) (*fetch
 			}
 			d.ensureInstallID()
 			u.prune(d, m)
-			f.data = *d
+			state = *d
 			return nil
 		})
 		if err == nil || errors.Is(err, ErrStaleManifest) || ctx.Err() != nil {
-			return f, err
+			return state, err
 		}
 		plan.Warnings = append(plan.Warnings, fmt.Errorf("selfupdate: state not saved: %w", err))
 	}
 	d, err := st.Load(ctx)
 	if err != nil {
 		plan.Warnings = append(plan.Warnings, fmt.Errorf("selfupdate: state not read: %w", err))
-		return f, nil
+		return state, nil
 	}
 	if len(opened.KeyIDs) > 0 && !u.InsecureAcceptStale {
 		probe := d
 		if err := probe.Advance(m.Serial, opened.Hash); err != nil {
-			return nil, err
+			return state, err
 		}
 	}
-	f.data = d
-	return f, nil
+	state = d
+	return state, nil
 }
 
 // prune drops records that lost their meaning: failures of artifacts the
@@ -418,7 +378,7 @@ func (u *Updater) memoryRules(m *Manifest, d *StateData, q *Query) []Rule {
 	now := u.now()
 	for i := range m.Releases {
 		r := &m.Releases[i]
-		a, _ := selectArtifact(r, q.Name, q.OS, q.Arch, caps)
+		a, _ := selectArtifact(r, q.Name, q.platform(), caps)
 		if a == nil {
 			continue
 		}
@@ -450,35 +410,50 @@ func (u *Updater) memoryRules(m *Manifest, d *StateData, q *Query) []Rule {
 // was found, or [ErrPendingRestart] when the release is installed already and
 // awaits a restart.
 func (u *Updater) Check(ctx context.Context) (*Plan, error) {
-	if len(u.Sources) == 0 || u.Product == "" {
-		return nil, errors.New("selfupdate: Updater needs Sources and Product")
+	minSerial := u.MinSerial
+	if u.InsecureAcceptStale {
+		minSerial = 0
 	}
-	if _, err := ParseVersion(u.Current); err != nil {
-		return nil, fmt.Errorf("selfupdate: current version %q: %w", u.Current, err)
-	}
-	plan := &Plan{}
-	f, err := u.fetch(ctx, plan)
+	resolver, err := NewResolver(ResolverConfig{
+		Sources: u.Sources, Trust: u.Trust, Product: u.Product, Clock: u.Clock, MinSerial: minSerial,
+	})
 	if err != nil {
 		return nil, err
 	}
-	opened := f.opened
+	if _, versionErr := ParseVersion(u.Current); versionErr != nil {
+		return nil, fmt.Errorf("selfupdate: current version %q: %w", u.Current, versionErr)
+	}
+	plan := &Plan{}
+	var state StateData
+	caps := u.capabilities()
+	opened, source, err := resolver.open(ctx, caps, func(opened *Opened) error {
+		var stateErr error
+		state, stateErr = u.fetchState(ctx, opened, plan)
+		return stateErr
+	})
+	if err != nil {
+		return nil, err
+	}
 	m := opened.Manifest
 	if u.OnManifest != nil {
 		if err = u.OnManifest(ctx, opened); err != nil {
 			return nil, err
 		}
 	}
-	pending, err := u.settle(ctx, &f.data, plan)
+	pending, err := u.settle(ctx, &state, plan)
 	if err != nil {
 		return nil, err
 	}
-	goos, goarch := u.platform()
-	q := Query{
-		Current: u.Current, Name: u.name(), OS: goos, Arch: goarch, Target: u.Target, InstallID: f.data.InstallID,
-		Facts: u.Facts, Grants: u.Grants, Capabilities: u.capabilities(),
+	platform := u.platform()
+	if platform.Kind == KindImage {
+		return nil, fmt.Errorf("%w: use Resolver to select images", ErrInvalid)
 	}
-	q.LocalRules = append(slices.Clone(u.LocalRules), u.memoryRules(m, &f.data, &q)...)
-	route, err := Resolve(m, q)
+	q := Query{
+		Current: u.Current, Name: u.name(), OS: platform.OS, Arch: platform.Arch, Variant: platform.Variant, Kind: platform.Kind, Target: u.Target, InstallID: state.InstallID,
+		Facts: u.Facts, Grants: u.Grants, Capabilities: caps,
+	}
+	q.LocalRules = append(slices.Clone(u.LocalRules), u.memoryRules(m, &state, &q)...)
+	route, err := resolver.upgrade(opened, q, platform)
 	if err != nil {
 		return nil, err
 	}
@@ -497,7 +472,7 @@ func (u *Updater) Check(ctx context.Context) (*Plan, error) {
 	if route.Artifact.Size > maxSize {
 		return nil, fmt.Errorf("%w: artifact of %d bytes", ErrTooLarge, route.Artifact.Size)
 	}
-	if a := f.data.Attempt; a != nil && a.Done && sameVersion(a.To, route.Next.Version) {
+	if a := state.Attempt; a != nil && a.Done && sameVersion(a.To, route.Next.Version) {
 		return nil, fmt.Errorf("%w: %s", ErrPendingRestart, a.To)
 	}
 	if j, err := u.journal(); err == nil {
@@ -506,21 +481,21 @@ func (u *Updater) Check(ctx context.Context) (*Plan, error) {
 		}
 	}
 	c := &Candidate{
-		Published: m.Published,
-		from:      u,
-		sourceIdx: f.source,
-		Product:   m.Product,
-		Version:   route.Next.Version,
-		Channels:  route.Next.Channels,
-		Labels:    route.Next.Labels,
-		Current:   u.Current,
-		Notes:     route.Next.Notes,
-		KeyIDs:    opened.KeyIDs,
-		Attrs:     route.Next.Attrs,
-		Artifact:  route.Artifact.clone(),
-		artifact:  route.Artifact.clone(),
-		Downgrade: route.Downgrade,
-		Reinstall: route.Reinstall,
+		Published:  m.Published,
+		from:       u,
+		resolution: resolver.resolution(opened, source, route.Next, route.Artifact),
+		Product:    m.Product,
+		Version:    route.Next.Version,
+		Channels:   route.Next.Channels,
+		Labels:     route.Next.Labels,
+		Current:    u.Current,
+		Notes:      route.Next.Notes,
+		KeyIDs:     opened.KeyIDs,
+		Attrs:      route.Next.Attrs,
+		Artifact:   route.Artifact.clone(),
+		artifact:   route.Artifact.clone(),
+		Downgrade:  route.Downgrade,
+		Reinstall:  route.Reinstall,
 	}
 	if u.Authorize != nil {
 		if err := u.Authorize(ctx, c); err != nil {
@@ -627,12 +602,8 @@ func (u *Updater) backoff(failures int) time.Duration {
 	if u.FailureBackoff != nil {
 		return u.FailureBackoff(failures)
 	}
-	const limit = 7 * 24 * time.Hour
-	wait := time.Hour
-	for i := 1; i < failures && wait < limit; i++ {
-		wait *= 4
-	}
-	return min(wait, limit)
+	config := backoff.Config{Initial: time.Hour, Max: 7 * 24 * time.Hour, Factor: 4}
+	return config.Delay(failures, nil)
 }
 
 // recordFailure counts a failure that may be transient, with a wait that grows.
@@ -786,7 +757,7 @@ func (u *Updater) files(c *Candidate) ([]File, error) {
 		return nil, err
 	}
 	if len(selected) == 0 {
-		goos, _ := u.platform()
+		goos := u.platform().OS
 		member := u.name()
 		if goos == "windows" {
 			member += ".exe"
@@ -880,7 +851,7 @@ func (u *Updater) install(ctx context.Context, c *Candidate, pending bool) (err 
 		defer func() { _ = os.RemoveAll(dir) }()
 	}
 	download := filepath.Join(dir, "selfupdate-"+downloadKey(a)+".download")
-	f, err := u.downloadShared(ctx, c, a, download)
+	f, err := u.downloadShared(ctx, c, download)
 	if err != nil {
 		return err
 	}
@@ -972,39 +943,15 @@ func (u *Updater) install(ctx context.Context, c *Candidate, pending bool) (err 
 // downloadShared is download for updaters that may share DownloadDir: they take
 // turns while the file is written. A finished file is only read, so the lock
 // ends with the download, and whoever comes next verifies and reuses the file.
-func (u *Updater) downloadShared(ctx context.Context, c *Candidate, a Artifact, dst string) (*os.File, error) {
+func (u *Updater) downloadShared(ctx context.Context, c *Candidate, dst string) (*os.File, error) {
 	if u.DownloadDir != "" {
-		l, err := lockFile(ctx, dst+".lock")
+		l, err := lockFile(ctx, dst+".lock", u.Clock)
 		if err != nil {
 			return nil, err
 		}
 		defer l.unlock()
 	}
-	return u.download(ctx, c, a, dst)
-}
-
-// download fetches the artifact from the source of the manifest, or else from
-// the others, which may be ahead: the content is checked either way.
-func (u *Updater) download(ctx context.Context, c *Candidate, a Artifact, dst string) (*os.File, error) {
-	f, err := Download(ctx, u.Sources[c.sourceIdx], a, dst, DownloadOptions{Progress: u.Progress})
-	if err == nil {
-		return f, nil
-	}
-	errs := []error{err}
-	for i, src := range u.Sources {
-		if i == c.sourceIdx {
-			continue
-		}
-		if ctx.Err() != nil {
-			break
-		}
-		f, err := Download(ctx, src, a, dst, DownloadOptions{Progress: u.Progress})
-		if err == nil {
-			return f, nil
-		}
-		errs = append(errs, err)
-	}
-	return nil, errors.Join(errs...)
+	return c.resolution.Download(ctx, dst, DownloadOptions{Progress: u.Progress})
 }
 
 // recordDowngrade keeps a downgrade from being undone by the next check while

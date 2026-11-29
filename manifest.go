@@ -27,7 +27,7 @@ var (
 // ManifestFormat is the only manifest format this package reads. An
 // incompatible format gets a new number and a new file name, and shares the
 // serial counter.
-const ManifestFormat = 1
+const ManifestFormat = 2
 
 // maxSerial keeps serials exact in tools that store numbers as doubles.
 const maxSerial = 1<<53 - 1
@@ -123,6 +123,18 @@ func (a *Artifact) clone() Artifact {
 	return c
 }
 
+// ArtifactKind describes how a release artifact is consumed.
+type ArtifactKind int
+
+const (
+	// KindArchive is a packed file or directory.
+	KindArchive ArtifactKind = iota + 1
+	// KindImage is a container image pinned by SHA-256.
+	KindImage
+	// KindFile is an unpacked file.
+	KindFile
+)
+
 // Artifact is one downloadable file of a release.
 type Artifact struct {
 	// Action says how to install the artifact; nil means replace.
@@ -134,6 +146,10 @@ type Artifact struct {
 	// which suits data files.
 	OS   string `json:"os,omitempty"`
 	Arch string `json:"arch,omitempty"`
+	// Variant is the exact architecture variant, such as "v7".
+	Variant string `json:"variant,omitempty"`
+	// Image is the repository name for KindImage.
+	Image string `json:"image,omitempty"`
 	// URL locates the file; the [Source] interprets it. [HTTPSource] resolves
 	// a relative URL against the manifest URL, [DirSource] takes a path
 	// below its directory.
@@ -142,15 +158,17 @@ type Artifact struct {
 	// required; when both are present both are checked.
 	SHA256 string `json:"sha256,omitempty"`
 	SHA512 string `json:"sha512,omitempty"`
-	// Requires lists capabilities needed to use this artifact.
-	Requires []string `json:"requires,omitempty"`
 	// rawFormat keeps a format name this package does not know, so that a
 	// future version providing it can still be judged.
 	rawFormat string
+	// Requires lists capabilities needed to use this artifact.
+	Requires []string `json:"requires,omitempty"`
+	// Kind is required in a manifest.
+	Kind ArtifactKind `json:"kind"`
 	// Size is the exact size of the file in bytes.
 	Size int64 `json:"size"`
 	// Format is how the file is packed.
-	Format Format `json:"format"`
+	Format Format `json:"format,omitempty"`
 }
 
 // Digest returns the strongest digest the artifact pins, as "sha512:<hex>" or
@@ -168,6 +186,9 @@ func (a *Artifact) Digest() string {
 // needs returns the capabilities using the artifact takes, its explicit ones
 // and those implied by its format, digests and action.
 func (a *Artifact) needs() []string {
+	if a.Kind == KindImage {
+		return a.Requires
+	}
 	format := a.rawFormat
 	if format == "" {
 		format = a.Format.String()
@@ -224,6 +245,9 @@ func (a *Artifact) compare(size int64, d Digests) error {
 
 // validate checks an artifact as a manifest must list it.
 func (a *Artifact) validate() error {
+	if a.Kind < KindArchive || a.Kind > KindFile {
+		return fmt.Errorf("%w: artifact %s without valid kind", ErrMalformedManifest, a.Name)
+	}
 	if a.Size <= 0 {
 		return fmt.Errorf("%w: artifact %s without size", ErrMalformedManifest, a.Name)
 	}
@@ -233,6 +257,13 @@ func (a *Artifact) validate() error {
 // validatePins checks everything but the size.
 func (a *Artifact) validatePins() error {
 	switch {
+	case a.Kind == KindImage:
+		if a.Name == "" || a.Image == "" || strings.ContainsAny(a.Image, "@ \t\r\n?#") || strings.Contains(a.Image, "//") ||
+			a.URL != "" || a.Format != FormatUnknown || a.rawFormat != "" ||
+			strings.Contains(a.Image[strings.LastIndex(a.Image, "/")+1:], ":") ||
+			!isHex(a.SHA256, sha256.Size) || a.SHA512 != "" || a.Action != nil {
+			return fmt.Errorf("%w: invalid image artifact %s", ErrMalformedManifest, a.Name)
+		}
 	case a.Name == "", a.URL == "":
 		return fmt.Errorf("%w: artifact without name or url", ErrMalformedManifest)
 	case a.SHA256 == "" && a.SHA512 == "":
@@ -403,8 +434,8 @@ func decodeRelease(raw json.RawMessage) (Release, bool) {
 	r.Artifacts = nil
 	for _, ra := range w.Artifacts {
 		var a struct {
-			Artifact
 			Format string `json:"format"`
+			Artifact
 		}
 		if json.Unmarshal(ra, &a) != nil {
 			continue

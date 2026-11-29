@@ -1,6 +1,7 @@
 package selfupdate
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -9,9 +10,14 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/djylb/lifecycle/backoff"
+	"github.com/djylb/lifecycle/rt"
+	"github.com/djylb/timeshim"
 )
 
 // Errors returned by [Journal] operations.
@@ -138,6 +144,8 @@ type ReplaceOptions struct {
 // context of each method bounds only the wait for that lock; a swap that
 // has started is never abandoned half-way.
 type Journal struct {
+	// Clock supplies retry deadlines and timers. Nil uses the system clock.
+	Clock timeshim.Clock
 	// Path is the journal file.
 	Path string
 	// RenameRetry is how long a rename is retried while another process
@@ -215,7 +223,7 @@ func (j Journal) opLock() string    { return j.Path + ".lock" }
 func (j Journal) stageLock() string { return j.Path + ".stage.lock" }
 
 func (j Journal) withLock(ctx context.Context, fn func() error) error {
-	l, err := lockFile(ctx, j.opLock())
+	l, err := lockFile(ctx, j.opLock(), j.Clock)
 	if err != nil {
 		return err
 	}
@@ -286,14 +294,7 @@ func (j Journal) save(st *journalState) error {
 	if err != nil {
 		return err
 	}
-	tmp := j.Path + ".tmp"
-	if err := writeSynced(tmp, data); err != nil {
-		return err
-	}
-	if err := j.rename(tmp, j.Path); err != nil {
-		return err
-	}
-	if err := syncDir(filepath.Dir(j.Path)); err != nil {
+	if err := j.publish(j.Path, data); err != nil {
 		return err
 	}
 	step("saved " + st.Phase)
@@ -301,7 +302,7 @@ func (j Journal) save(st *journalState) error {
 }
 
 func (j Journal) remove() error {
-	if err := errors.Join(removeIfExists(j.Path+".tmp"), removeIfExists(j.Path)); err != nil {
+	if err := removeIfExists(j.Path); err != nil {
 		return err
 	}
 	if err := syncDir(filepath.Dir(j.Path)); err != nil {
@@ -311,42 +312,82 @@ func (j Journal) remove() error {
 	return nil
 }
 
-func writeSynced(p string, data []byte) (err error) {
-	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+func (j Journal) publish(name string, data []byte) error {
+	dir := filepath.Dir(name)
+	root, err := rt.OpenOSFS(dir)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if cerr := f.Close(); err == nil {
-			err = cerr
-		}
-	}()
-	if _, err := f.Write(data); err != nil {
-		return err
-	}
-	return f.Sync()
+	defer func() { _ = root.Close() }()
+	return rt.Publish(journalFS{OSFS: root, j: j, dir: dir}, filepath.Base(name), bytes.NewReader(data), 0o600)
 }
 
-// rename renames from to to, retrying for a while when the failure looks
-// like another process holding the file open.
-func (j Journal) rename(from, to string) error {
-	retry := j.RenameRetry
-	if retry <= 0 {
-		retry = 10 * time.Second
-	}
-	deadline := time.Now().Add(retry)
-	for {
-		var err error
+type journalFS struct {
+	*rt.OSFS
+	dir string
+	j   Journal
+}
+
+func (f journalFS) Replace(from, to string) error {
+	return f.j.retryRename(func() error {
 		if testHookRename != nil {
-			err = testHookRename(from, to)
+			if err := testHookRename(filepath.Join(f.dir, from), filepath.Join(f.dir, to)); err != nil {
+				return err
+			}
 		}
-		if err == nil {
-			err = os.Rename(from, to)
-		}
-		if err == nil || !transientRename(err) || time.Now().After(deadline) {
+		return f.OSFS.Replace(from, to)
+	})
+}
+
+func (f journalFS) SyncDir(name string) error {
+	switch runtime.GOOS {
+	case "js", "wasip1", "plan9":
+		return nil
+	default:
+		return f.OSFS.SyncDir(name)
+	}
+}
+
+// rename moves a staged file or directory within its destination directory.
+func (j Journal) rename(from, to string) error {
+	dir := filepath.Dir(to)
+	if filepath.Dir(from) != dir {
+		return &os.LinkError{Op: "rename", Old: from, New: to, Err: fs.ErrInvalid}
+	}
+	root, err := rt.OpenOSFS(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	fsys := journalFS{OSFS: root, j: j, dir: dir}
+	return fsys.Replace(filepath.Base(from), filepath.Base(to))
+}
+
+func (j Journal) retryRename(rename func() error) error {
+	budget := j.RenameRetry
+	if budget <= 0 {
+		budget = 10 * time.Second
+	}
+	clock := timeshim.Or(j.Clock)
+	deadline := clock.Now().Add(budget)
+	retry := backoff.New(backoff.Config{Initial: 10 * time.Millisecond, Max: 500 * time.Millisecond, Factor: 2}, nil)
+	for {
+		err := rename()
+		if !transientRename(err) {
 			return err
 		}
-		time.Sleep(50 * time.Millisecond)
+		left := deadline.Sub(clock.Now())
+		if left <= 0 {
+			return err
+		}
+		if d := retry.Next(); d < left {
+			<-timeshim.NewTimer(clock, d).C
+		} else {
+			<-timeshim.NewTimerAt(clock, deadline).C
+		}
+		if !clock.Now().Before(deadline) {
+			return err
+		}
 	}
 }
 

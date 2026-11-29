@@ -2,7 +2,7 @@
 
 Package `selfupdate` lets a Go program update itself and the data files it
 depends on: daemons, command-line tools, agents on servers, desktop programs
-and small devices alike. It uses the standard library only.
+and small devices alike.
 
 ```
 go get github.com/djylb/selfupdate
@@ -111,7 +111,7 @@ JSON form of `Manifest`, and `sign` refuses unknown fields and lint errors:
 
 ```jsonc
 {
-  "format": 1,
+  "format": 2,
   "product": "app",
   "baseline": [],
   "releases": [
@@ -132,6 +132,20 @@ a fixed address, listing every maintenance line, and do not put a pre-release
 outside a channel: everyone would see it. Serials never go down, so to go back
 to an older manifest run `selfupdate revert -from old.json -in manifest.json`
 and sign the result.
+
+## Resolve releases
+
+Configure a `Resolver` with your ordered signed index sources, product name
+and signature policy. Call `Exact` with a version and a `Platform` for a new
+installation, or `Upgrade` with the current version and policy in a `Query`.
+Set `Platform.Variant` for variant-specific artifacts, and select an image
+with `KindImage`. Use the returned digest reference with your registry
+client, or call `Resolution.Download` for file and archive artifacts.
+
+Upload every referenced artifact before publishing the signed index. Call
+`VerifyPublished` with a source that can open the uploaded artifacts, then
+sign and publish the index. For image artifacts, the source opens the
+registry manifest by its repository and digest.
 
 ## Upgrade paths
 

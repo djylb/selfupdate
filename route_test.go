@@ -16,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/djylb/timeshim"
 )
 
 const zero64 = "0000000000000000000000000000000000000000000000000000000000000000"
@@ -360,8 +362,8 @@ func signRaw(t *testing.T, k testKey, payload string) []byte {
 // in its entry, and what a client cannot use disappears by layer.
 func TestForwardCompatibility(t *testing.T) {
 	k := newTestKey(t)
-	good := `{"name":"app","url":"a","size":1,"format":"raw","sha256":"` + zero64 + `"}`
-	const head = `{"format":1,"serial":1,"product":"app","published":"2030-01-01T00:00:00Z","expires":"2031-01-01T00:00:00Z","baseline":[],"future":{"x":1},`
+	good := `{"name":"app","url":"a","size":1,"kind":3,"format":"raw","sha256":"` + zero64 + `"}`
+	const head = `{"format":2,"serial":1,"product":"app","published":"2030-01-01T00:00:00Z","expires":"2031-01-01T00:00:00Z","baseline":[],"future":{"x":1},`
 	open := func(body string) *Manifest {
 		t.Helper()
 		o, err := OpenManifest(signRaw(t, k, head+body+"}"), k.trust(), testNow)
@@ -369,8 +371,8 @@ func TestForwardCompatibility(t *testing.T) {
 		return o.Manifest
 	}
 	m := open(`"releases":[{"version":"2.0.0","new":1,"artifacts":[
-		{"name":"app","url":"z","size":1,"format":"tar.zst","sha256":"` + zero64 + `"},
-		{"name":"app","url":"r","size":1,"format":"raw","sha256":"` + zero64 + `","requires":["selfupdate:new"]},
+		{"name":"app","url":"z","size":1,"kind":3,"format":"tar.zst","sha256":"` + zero64 + `"},
+		{"name":"app","url":"r","size":1,"kind":3,"format":"raw","sha256":"` + zero64 + `","requires":["selfupdate:new"]},
 		{"name":"app","size":"not a number"},
 		` + good + `]},{"version":"latest","artifacts":[]},{"version":3,"artifacts":[]}]`)
 	if len(m.Releases) != 1 || len(m.Releases[0].Artifacts) != 3 {
@@ -404,7 +406,7 @@ func TestForwardCompatibility(t *testing.T) {
 	if _, err := Resolve(m, Query{Current: "1.0.0"}); !errors.Is(err, ErrUnsupportedManifest) {
 		t.Fatalf("top level: %v", err)
 	}
-	if _, err := OpenManifest(signRaw(t, k, `{"format":2}`), k.trust(), testNow); !errors.Is(err, ErrUnsupportedManifest) {
+	if _, err := OpenManifest(signRaw(t, k, `{"format":3}`), k.trust(), testNow); !errors.Is(err, ErrUnsupportedManifest) {
 		t.Fatalf("new format: %v", err)
 	}
 }
@@ -434,7 +436,7 @@ func TestUpdaterRejectedRoutesOn(t *testing.T) {
 	must(t, JournalFor(e.exe).Rollback(bg))
 	must(t, u.RecordOutcome(bg, Outcome{Status: StatusRolledBack, Cause: RollbackInterrupted}))
 	// It does not expire, and a grant lifts it.
-	u.Now = func() time.Time { return testNow.Add(20 * time.Hour) }
+	u.Clock = timeshim.NewFake(testNow.Add(20 * time.Hour))
 	if c := check(t, u); c.Version != "1.9.4" {
 		t.Errorf("after a while: %s", c.Version)
 	}
@@ -448,8 +450,8 @@ func TestUpdaterFailureMemory(t *testing.T) {
 	e := newUpdaterEnv(t)
 	r15, r2 := e.release(t, "1.5.0", ""), e.release(t, "2.0.0", "")
 	u := e.publish(t, manifestOf("app", r15, r2))
-	now := testNow
-	u.Now = func() time.Time { return now }
+	clock := timeshim.NewFake(testNow)
+	u.Clock = clock
 	out := Outcome{Status: StatusRolledBack, Cause: RollbackUnconfirmed, Version: "2.0.0", Previous: "1.0.0", Digest: r2.Artifacts[0].Digest()}
 	// An interrupted swap says nothing about the release.
 	interrupted := out
@@ -463,12 +465,12 @@ func TestUpdaterFailureMemory(t *testing.T) {
 		t.Fatalf("not routed around: %s", c.Version)
 	}
 	// The wait ends, and grows with each failure up to the limit.
-	now = now.Add(time.Hour)
+	clock.Advance(time.Hour)
 	if c := check(t, u); c.Version != "2.0.0" {
 		t.Fatalf("after the wait: %s", c.Version)
 	}
 	must(t, u.RecordOutcome(bg, out))
-	now = now.Add(3 * time.Hour)
+	clock.Advance(3 * time.Hour)
 	if c := check(t, u); c.Version != "1.5.0" {
 		t.Fatalf("second wait too short: %s", c.Version)
 	}
@@ -499,8 +501,8 @@ func TestUpdaterStaleAndSources(t *testing.T) {
 	oldURL := e.fs.put("old.json", mustSign(t, old, e.key))
 	newURL := e.fs.put("new.json", mustSign(t, newer, e.key))
 	u := &Updater{
-		Sources: []Source{&HTTPSource{URL: newURL}}, Trust: e.key.trust(), Now: func() time.Time { return testNow },
-		State: FileState(filepath.Join(t.TempDir(), "state.json")), Product: "app", Current: "1.0.0", Executable: e.exe, OS: "linux", Arch: "amd64",
+		Sources: []Source{&HTTPSource{URL: newURL}}, Trust: e.key.trust(), Clock: timeshim.NewFake(testNow),
+		State: FileState(filepath.Join(t.TempDir(), "state.json")), Product: "app", Current: "1.0.0", Executable: e.exe, Platform: Platform{OS: "linux", Arch: "amd64"},
 	}
 	if c := check(t, u); c.Version != "3.0.0" {
 		t.Fatalf("newest: %s", c.Version)
@@ -537,8 +539,8 @@ func TestUpdaterAction(t *testing.T) {
 	if p, err := u.Check(t.Context()); err != nil || p.Candidate != nil {
 		t.Fatalf("unregistered action: %+v %v", p, err)
 	}
-	now := testNow
-	u.Now = func() time.Time { return now }
+	clock := timeshim.NewFake(testNow)
+	u.Clock = clock
 	var got ActionContext
 	u.Actions = map[string]ActionFunc{"handoff": func(_ context.Context, a ActionContext) (ActionResult, error) {
 		got = a
@@ -554,7 +556,7 @@ func TestUpdaterAction(t *testing.T) {
 		t.Fatalf("pending: %+v %v", p, err)
 	}
 	// Unconfirmed past the window counts as a failure.
-	now = now.Add(2 * time.Hour)
+	clock.Advance(2 * time.Hour)
 	if p, err := u.Check(t.Context()); err != nil || p.Route.Status == RouteHandoffPending {
 		t.Fatalf("after the window: %+v %v", p, err)
 	}

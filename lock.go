@@ -8,6 +8,9 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/djylb/lifecycle/backoff"
+	"github.com/djylb/timeshim"
 )
 
 // errLocked reports that a lock taken without waiting is held elsewhere.
@@ -30,23 +33,23 @@ type fileLock struct {
 }
 
 // lockFile takes the lock at path, waiting until ctx ends.
-func lockFile(ctx context.Context, path string) (*fileLock, error) {
-	return takeLock(ctx, path, true)
+func lockFile(ctx context.Context, path string, clock timeshim.Clock) (*fileLock, error) {
+	return takeLock(ctx, path, true, clock)
 }
 
 // tryLockFile takes the lock at path or fails at once with errLocked. The
 // attempt never waits, so cancelling ctx does not interrupt it: crash
 // recovery must run to the end.
 func tryLockFile(ctx context.Context, path string) (*fileLock, error) {
-	return takeLock(context.WithoutCancel(ctx), path, false)
+	return takeLock(context.WithoutCancel(ctx), path, false, nil)
 }
 
-func takeLock(ctx context.Context, path string, wait bool) (*fileLock, error) {
+func takeLock(ctx context.Context, path string, wait bool, clock timeshim.Clock) (*fileLock, error) {
 	local, err := acquireLocal(ctx, lockKey(path), wait)
 	if err != nil {
 		return nil, err
 	}
-	f, err := acquireSystem(ctx, path, wait)
+	f, err := acquireSystem(ctx, path, wait, clock)
 	if err != nil {
 		local.release()
 		return nil, err
@@ -67,8 +70,8 @@ func (l *fileLock) unlock() {
 
 // acquireSystem takes the system lock on the file at path, polling while
 // another process holds it.
-func acquireSystem(ctx context.Context, path string, wait bool) (*os.File, error) {
-	delay := time.Millisecond
+func acquireSystem(ctx context.Context, path string, wait bool, clock timeshim.Clock) (*os.File, error) {
+	retry := backoff.New(backoff.Config{Initial: time.Millisecond, Max: 50 * time.Millisecond, Factor: 2}, nil)
 	for {
 		f, err := openLockFile(path)
 		if err != nil {
@@ -95,14 +98,13 @@ func acquireSystem(ctx context.Context, path string, wait bool) (*os.File, error
 		if !wait {
 			return nil, errLocked
 		}
-		t := time.NewTimer(delay)
+		t := timeshim.NewTimer(timeshim.Or(clock), retry.Next())
 		select {
 		case <-ctx.Done():
 			t.Stop()
 			return nil, ctx.Err()
 		case <-t.C:
 		}
-		delay = min(2*delay, 50*time.Millisecond)
 	}
 }
 

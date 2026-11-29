@@ -99,6 +99,7 @@ func ExampleSignManifest() {
 				URL:    "app-1.5.0-linux-amd64",
 				Size:   int64(len(binary)),
 				SHA256: fmt.Sprintf("%x", d.SHA256),
+				Kind:   selfupdate.KindFile,
 				Format: selfupdate.FormatRaw,
 			}},
 		}},

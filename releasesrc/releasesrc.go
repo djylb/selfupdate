@@ -7,7 +7,8 @@
 //
 //   - as a [selfupdate.Source] it provides a signed manifest published as a
 //     release file, and the artifacts it lists; everything is checked
-//     against the manifest's signatures, so the source need not be trusted;
+//     against the manifest's signatures, so the source need not be trusted.
+//     Use a signed manifest at a fixed address for a product release index;
 //   - [Source.Pull] fetches files pinned only by the SHA-256 digests the
 //     publisher posts next to them, with [selfupdate.DownloadOptions]
 //     DigestOnly. This is weaker than a signed manifest: whoever can change
@@ -281,18 +282,9 @@ func (s *Source) Fetch(ctx context.Context) ([]byte, error) {
 // the release mirrors in order, using its final path segment when it is a
 // file name. Direct has no mirror fallbacks.
 func (s *Source) Open(ctx context.Context, a selfupdate.Artifact, offset int64) (io.ReadCloser, int64, error) {
-	var candidates []candidate
-	switch u, err := url.Parse(a.URL); {
-	case err == nil && (u.Scheme == "http" || u.Scheme == httpsScheme) && u.Host != "":
-		file, _ := url.PathUnescape(path.Base(u.EscapedPath()))
-		if strings.HasSuffix(u.EscapedPath(), "/") || !validName(file) {
-			file = ""
-		}
-		candidates = s.fileURLs(file, a.URL)
-	case validName(a.URL) && err == nil && u.Scheme == "" && u.Host == "":
-		candidates = s.fileURLs(a.URL, "")
-	default:
-		return nil, 0, fmt.Errorf("releasesrc: %w: artifact URL %q is neither a file name nor an HTTP(S) URL", selfupdate.ErrMalformedManifest, a.URL)
+	candidates, err := s.artifactCandidates(a.URL)
+	if err != nil {
+		return nil, 0, err
 	}
 	var errs []error
 	for _, c := range candidates {
@@ -312,6 +304,31 @@ func (s *Source) Open(ctx context.Context, a selfupdate.Artifact, offset int64) 
 		}
 	}
 	return nil, 0, errors.Join(errs...)
+}
+
+// ArtifactURLs returns the ordered candidate URLs before OnArtifactURL runs.
+func (s *Source) ArtifactURLs(a selfupdate.Artifact) []string {
+	candidates, _ := s.artifactCandidates(a.URL)
+	urls := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		urls = append(urls, c.url)
+	}
+	return urls
+}
+
+func (s *Source) artifactCandidates(ref string) ([]candidate, error) {
+	switch u, err := url.Parse(ref); {
+	case err == nil && (u.Scheme == "http" || u.Scheme == httpsScheme) && u.Host != "":
+		file, _ := url.PathUnescape(path.Base(u.EscapedPath()))
+		if strings.HasSuffix(u.EscapedPath(), "/") || !validName(file) {
+			file = ""
+		}
+		return s.fileURLs(file, ref), nil
+	case validName(ref) && err == nil && u.Scheme == "" && u.Host == "":
+		return s.fileURLs(ref, ""), nil
+	default:
+		return nil, fmt.Errorf("releasesrc: %w: artifact URL %q is neither a file name nor an HTTP(S) URL", selfupdate.ErrMalformedManifest, ref)
+	}
 }
 
 // fileURLs locates a file without reading release metadata. When primary is

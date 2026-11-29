@@ -8,7 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
+
+	"github.com/djylb/timeshim"
 )
 
 func sibling(t *testing.T, dir string, m *Manifest, current string, base *Updater) *Updater {
@@ -123,7 +124,7 @@ func TestFinishedActionWithoutTakeoverFailsAfterTimeout(t *testing.T) {
 	must(t, err)
 	must(t, u.Apply(bg, p.Candidate))
 	now := testNow.Add(2 * u.backoff(1))
-	u.Now = func() time.Time { return now }
+	u.Clock = timeshim.NewFake(now)
 	_, err = u.Check(bg)
 	must(t, err)
 	if d, _ := u.State.Load(bg); d.Attempt != nil || len(d.Failed) != 1 {
