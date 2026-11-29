@@ -34,7 +34,7 @@ func (s resolverSource) Open(ctx context.Context, a Artifact, offset int64) (io.
 	return s.DirSource.Open(ctx, a, offset)
 }
 
-func (s resolverSource) ArtifactURLs(Artifact) []string { return s.urls }
+func (s resolverSource) ArtifactURLs(_ Artifact) []string { return s.urls }
 
 func TestResolver(t *testing.T) {
 	key := newTestKey(t)
