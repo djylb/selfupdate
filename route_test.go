@@ -433,7 +433,7 @@ func TestUpdaterRejectedRoutesOn(t *testing.T) {
 	if readFile(t, e.exe) != "app 1.9.4" {
 		t.Fatal("bridge not installed")
 	}
-	must(t, JournalFor(e.exe).Rollback(bg))
+	must(t, testJournal(t, e.exe).Rollback(bg))
 	must(t, u.RecordOutcome(bg, Outcome{Status: StatusRolledBack, Cause: RollbackInterrupted}))
 	// It does not expire, and a grant lifts it.
 	u.Clock = timeshim.NewFake(testNow.Add(20 * time.Hour))
@@ -501,8 +501,9 @@ func TestUpdaterStaleAndSources(t *testing.T) {
 	oldURL := e.fs.put("old.json", mustSign(t, old, e.key))
 	newURL := e.fs.put("new.json", mustSign(t, newer, e.key))
 	u := &Updater{
+		Journal: testJournal(t, e.exe),
 		Sources: []Source{&HTTPSource{URL: newURL}}, Trust: e.key.trust(), Clock: timeshim.NewFake(testNow),
-		State: FileState(filepath.Join(t.TempDir(), "state.json")), Product: "app", Current: "1.0.0", Executable: e.exe, Platform: Platform{OS: "linux", Arch: "amd64"},
+		State: testFileState(t, filepath.Join(t.TempDir(), "state.json")), Product: "app", Current: "1.0.0", Executable: e.exe, Platform: Platform{OS: "linux", Arch: "amd64"},
 	}
 	if c := check(t, u); c.Version != "3.0.0" {
 		t.Fatalf("newest: %s", c.Version)
@@ -565,7 +566,7 @@ func TestUpdaterAction(t *testing.T) {
 	}
 	// Confirmation and import.
 	must(t, ConfirmHandoff(bg, u.State))
-	fresh := FileState(filepath.Join(t.TempDir(), "state.json"))
+	fresh := testFileState(t, filepath.Join(t.TempDir(), "state.json"))
 	must(t, ImportState(bg, fresh, got.StateSnapshot))
 	d, err := fresh.Load(bg)
 	must(t, err)
@@ -577,7 +578,7 @@ func TestUpdaterAction(t *testing.T) {
 func TestStateKeepsUnknownFields(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "s.json")
 	must(t, os.WriteFile(p, []byte(`{"serial":3,"from_the_future":{"a":1}}`), 0o600))
-	s := FileState(p)
+	s := testFileState(t, p)
 	must(t, s.Update(bg, func(d *StateData) error {
 		return d.Advance(4, [32]byte{1})
 	}))
@@ -594,7 +595,7 @@ func TestJournalRollbackCause(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "app")
 	must(t, os.WriteFile(target, []byte("old"), 0o755))
-	j := JournalFor(target)
+	j := testJournal(t, target)
 	must(t, j.Replace(bg, []Replacement{stage(t, target, "new")}, ReplaceOptions{Version: "2", Previous: "1", Digest: "d", Pending: true}))
 	out, err := j.Startup(bg, 1)
 	must(t, err)

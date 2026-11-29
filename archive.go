@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"os"
 	"path"
 	"path/filepath"
 	"strings"
@@ -184,7 +183,11 @@ func (in *input) stream() io.Reader { return io.NewSectionReader(in, 0, in.size)
 // selected name that occurs twice or is missing. On error the files
 // written so far are removed; files that existed before are never
 // touched. ctx cancels a long extraction.
-func Extract(ctx context.Context, src io.ReaderAt, size int64, format Format, members []Member, opts ExtractOptions) (err error) {
+func Extract(ctx context.Context, src io.ReaderAt, size int64, format Format, members []Member, opts ExtractOptions) error {
+	return extract(ctx, src, size, format, members, opts, Journal{})
+}
+
+func extract(ctx context.Context, src io.ReaderAt, size int64, format Format, members []Member, opts ExtractOptions, j Journal) (err error) {
 	opts = opts.withDefaults()
 	names, paths := map[string]bool{}, map[string]bool{}
 	for _, m := range members {
@@ -205,7 +208,7 @@ func Extract(ctx context.Context, src io.ReaderAt, size int64, format Format, me
 	defer func() {
 		if err != nil {
 			for _, p := range created {
-				_ = os.Remove(p)
+				_ = j.filesystem().Remove(p)
 			}
 		}
 	}()
@@ -215,7 +218,7 @@ func Extract(ctx context.Context, src io.ReaderAt, size int64, format Format, me
 		}
 		// writeLimited removes what it created if it fails, and never
 		// replaces an existing file.
-		if err := writeLimited(m.Path, m.Mode, r, opts.MaxFileSize); err != nil {
+		if err := j.writeLimited(m.Path, m.Mode, r, opts.MaxFileSize); err != nil {
 			return err
 		}
 		written[m.Name] = true
@@ -282,7 +285,11 @@ func Extract(ctx context.Context, src io.ReaderAt, size int64, format Format, me
 // synced, so dst can be swapped in by a [Journal]. An archive with no
 // regular file under prefix fails with [ErrMissingMember]. On error dst is
 // removed. ctx cancels a long extraction.
-func ExtractDir(ctx context.Context, src io.ReaderAt, size int64, format Format, prefix string, dst string, opts ExtractOptions) (err error) {
+func ExtractDir(ctx context.Context, src io.ReaderAt, size int64, format Format, prefix string, dst string, opts ExtractOptions) error {
+	return extractDir(ctx, src, size, format, prefix, dst, opts, Journal{})
+}
+
+func extractDir(ctx context.Context, src io.ReaderAt, size int64, format Format, prefix, dst string, opts ExtractOptions, j Journal) (err error) {
 	opts = opts.withDefaults()
 	if prefix != "" && !fs.ValidPath(prefix) {
 		return fmt.Errorf("%w: invalid prefix %q", ErrUnsafeEntry, prefix)
@@ -290,12 +297,12 @@ func ExtractDir(ctx context.Context, src io.ReaderAt, size int64, format Format,
 	if !format.archive() {
 		return fmt.Errorf("selfupdate: format %v holds no directory", format)
 	}
-	if err = os.Mkdir(dst, 0o755); err != nil {
+	if err = j.mkdir(dst); err != nil {
 		return err
 	}
 	defer func() {
 		if err != nil {
-			_ = os.RemoveAll(dst)
+			_ = j.removeAll(dst)
 		}
 	}()
 	seen := map[string]bool{}
@@ -309,6 +316,9 @@ func ExtractDir(ctx context.Context, src io.ReaderAt, size int64, format Format,
 		if lerr != nil || strings.Contains(rel, `\`) {
 			return fmt.Errorf("%w: %q", ErrUnsafeEntry, name)
 		}
+		if !j.osPaths() {
+			local = rel
+		}
 		switch {
 		case dir:
 			return nil
@@ -318,18 +328,18 @@ func ExtractDir(ctx context.Context, src io.ReaderAt, size int64, format Format,
 			return fmt.Errorf("%w: duplicate entry %s", ErrUnsafeEntry, name)
 		}
 		seen[local] = true
-		parent := filepath.Dir(local)
-		if err := mkdirUnder(dst, parent); err != nil {
+		parent := j.dir(local)
+		if err := j.mkdirUnder(dst, parent); err != nil {
 			return err
 		}
-		for d := parent; !dirs[d]; d = filepath.Dir(d) {
+		for d := parent; !dirs[d]; d = j.dir(d) {
 			dirs[d] = true
 		}
 		mode := fs.FileMode(0o644)
 		if exec {
 			mode = 0o755
 		}
-		return writeLimited(filepath.Join(dst, local), mode, r, opts.MaxFileSize)
+		return j.writeLimited(j.join(dst, local), mode, r, opts.MaxFileSize)
 	}
 	in := &input{ctx: ctx, r: src, size: size, progress: opts.Progress}
 	syncAll := func() error {
@@ -337,7 +347,7 @@ func ExtractDir(ctx context.Context, src io.ReaderAt, size int64, format Format,
 			return fmt.Errorf("%w: no files under %q", ErrMissingMember, prefix)
 		}
 		for d := range dirs {
-			if err := syncDir(filepath.Join(dst, d)); err != nil {
+			if err := j.filesystem().SyncDir(j.join(dst, d)); err != nil {
 				return err
 			}
 		}
@@ -355,15 +365,15 @@ func ExtractDir(ctx context.Context, src io.ReaderAt, size int64, format Format,
 
 // mkdirUnder creates rel below root, refusing to pass through anything
 // that is not a directory; root is new, so nothing else can be there.
-func mkdirUnder(root, rel string) error {
+func (j Journal) mkdirUnder(root, rel string) error {
 	if rel == "." {
 		return nil
 	}
-	p := filepath.Join(root, rel)
-	if err := os.MkdirAll(p, 0o755); err != nil {
+	p := j.join(root, rel)
+	if err := j.mkdirAll(p); err != nil {
 		return err
 	}
-	fi, err := os.Lstat(p)
+	fi, err := j.lstat(p)
 	if err != nil {
 		return err
 	}
@@ -485,11 +495,11 @@ func (eofReader) Read([]byte) (int, error) { return 0, io.EOF }
 // writeLimited creates path exclusively and copies at most limit bytes
 // from r into it, failing if r holds more. On failure it removes the file
 // it created; an existing file makes it fail without touching it.
-func writeLimited(p string, mode fs.FileMode, r io.Reader, limit int64) (err error) {
+func (j Journal) writeLimited(p string, mode fs.FileMode, r io.Reader, limit int64) (err error) {
 	if mode == 0 {
 		mode = 0o644
 	}
-	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode.Perm())
+	f, err := j.filesystem().Create(p, mode.Perm())
 	if err != nil {
 		return err
 	}
@@ -498,7 +508,7 @@ func writeLimited(p string, mode fs.FileMode, r io.Reader, limit int64) (err err
 			err = cerr
 		}
 		if err != nil {
-			_ = os.Remove(p)
+			_ = j.filesystem().Remove(p)
 		}
 	}()
 	n, err := io.Copy(f, io.LimitReader(r, limit+1))
@@ -506,10 +516,12 @@ func writeLimited(p string, mode fs.FileMode, r io.Reader, limit int64) (err err
 		return err
 	}
 	if n > limit {
-		return fmt.Errorf("%w: %s is larger than %d bytes", ErrTooLarge, filepath.Base(p), limit)
+		return fmt.Errorf("%w: %s is larger than %d bytes", ErrTooLarge, j.base(p), limit)
 	}
-	if err := f.Chmod(mode.Perm()); err != nil && !errors.Is(err, errors.ErrUnsupported) {
-		return err
+	if f, ok := f.(interface{ Chmod(mode fs.FileMode) error }); ok {
+		if err := f.Chmod(mode.Perm()); err != nil && !errors.Is(err, errors.ErrUnsupported) {
+			return err
+		}
 	}
 	return f.Sync()
 }

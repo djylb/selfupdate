@@ -37,9 +37,11 @@ func (e *updaterEnv) publish(t *testing.T, m *Manifest) *Updater {
 	e.serial++
 	m.Serial = e.serial
 	url := e.fs.put("manifest.json", mustSign(t, m, e.key))
+	j := testDisk(t, "")
 	return &Updater{
+		Journal:    j,
 		Sources:    []Source{&HTTPSource{URL: url}},
-		State:      FileState(filepath.Join(t.TempDir(), "state.json")),
+		State:      testFileState(t, filepath.Join(t.TempDir(), "state.json")),
 		Trust:      e.key.trust(),
 		Clock:      timeshim.NewFake(testNow),
 		Product:    "app",
@@ -295,14 +297,14 @@ func TestUpdaterSharedDownloadDir(t *testing.T) {
 	u := e.publish(t, manifestOf("app", e.release(t, "2.0.0", "")))
 	u.DownloadDir = t.TempDir()
 	c := check(t, u)
-	l, err := lockFile(bg, filepath.Join(u.DownloadDir, "selfupdate-"+downloadKey(c.artifact)+".download.lock"), nil)
+	l, err := u.Journal.lock(bg, filepath.Join(u.DownloadDir, "selfupdate-"+downloadKey(c.artifact)+".download.lock"))
 	must(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	if err := u.Apply(ctx, c); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("shared download: %v", err)
 	}
 	cancel()
-	l.unlock()
+	closeQuietly(l)
 	must(t, u.Apply(t.Context(), c))
 	if readFile(t, e.exe) != "app 2.0.0" {
 		t.Fatal("not installed")
@@ -342,22 +344,22 @@ func TestUpdaterJournal(t *testing.T) {
 	if _, err := u.Update(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := JournalFor(e.exe).Startup(bg, 1); err != nil || out.Status != StatusPending || out.Version != "2.0.0" {
+	if out, err := testJournal(t, e.exe).Startup(bg, 1); err != nil || out.Status != StatusPending || out.Version != "2.0.0" {
 		t.Fatalf("executable journal: %+v %v", out, err)
 	}
-	must(t, JournalFor(e.exe).Commit(bg))
+	must(t, testJournal(t, e.exe).Commit(bg))
 	// A data updater with its own journal does not wait for the program.
 	data := filepath.Join(filepath.Dir(e.exe), "app.dat")
 	r := e.publish(t, manifestOf("app", e.release(t, "3.0.0", "")))
 	r.Name, r.Current = "app", "2.0.0"
 	r.Files = []File{{Member: "app.dat", Target: data}}
-	r.Journal = JournalFor(data)
-	must(t, JournalFor(e.exe).Replace(bg, []Replacement{stage(t, e.exe, "pending")}, ReplaceOptions{Pending: true}))
+	r.Journal = testJournal(t, data)
+	must(t, testJournal(t, e.exe).Replace(bg, []Replacement{stage(t, e.exe, "pending")}, ReplaceOptions{Pending: true}))
 	must(t, r.Install(t.Context(), check(t, r)))
 	if readFile(t, data) != "data 3.0.0" {
 		t.Fatal("data not installed")
 	}
-	must(t, JournalFor(e.exe).Rollback(bg))
+	must(t, testJournal(t, e.exe).Rollback(bg))
 }
 
 func TestUpdaterSelection(t *testing.T) {
@@ -411,8 +413,9 @@ func TestUpdaterDirectoryAndDirSource(t *testing.T) {
 	must(t, os.Mkdir(web, 0o755))
 	must(t, os.WriteFile(filepath.Join(web, "index.html"), []byte("old"), 0o644))
 	u := &Updater{
+		Journal: testJournal(t, e.exe),
 		Sources: []Source{&DirSource{Dir: media}}, Trust: e.key.trust(), Clock: timeshim.NewFake(testNow),
-		State:   FileState(filepath.Join(t.TempDir(), "state.json")),
+		State:   testFileState(t, filepath.Join(t.TempDir(), "state.json")),
 		Product: "app", Current: "1.0.0", Executable: e.exe,
 		Files: []File{{Member: "app", Target: "app"}, {Member: "web", Target: "web", Dir: true}},
 	}
@@ -422,7 +425,7 @@ func TestUpdaterDirectoryAndDirSource(t *testing.T) {
 	if readFile(t, e.exe) != "app 2.0.0" || readFile(t, filepath.Join(web, "index.html")) != "new" {
 		t.Fatal("not installed")
 	}
-	must(t, JournalFor(e.exe).Rollback(bg))
+	must(t, testJournal(t, e.exe).Rollback(bg))
 	if readFile(t, e.exe) != "app 1.0.0" || readFile(t, filepath.Join(web, "index.html")) != "old" {
 		t.Fatal("not rolled back")
 	}
@@ -446,7 +449,7 @@ func TestUpdaterCleanupBusy(t *testing.T) {
 	must(t, os.WriteFile(left, []byte("old"), 0o644))
 	must(t, os.Chmod(stuck, 0o555))
 	t.Cleanup(func() { _ = os.Chmod(stuck, 0o755) })
-	j := JournalFor(e.exe)
+	j := testJournal(t, e.exe)
 	must(t, j.save(&journalState{Phase: phaseCleanup, Files: []journalFile{{Target: e.exe, Trash: left}}}))
 	if _, err := u.Update(t.Context()); !errors.Is(err, ErrBusy) {
 		t.Fatalf("update over leftovers: %v", err)

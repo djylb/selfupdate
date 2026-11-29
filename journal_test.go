@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -28,7 +29,11 @@ func listDir(t testing.TB, dir string) []string {
 	}
 	names := make([]string, 0, len(entries))
 	for _, e := range entries {
-		names = append(names, e.Name())
+		name := e.Name()
+		if strings.HasSuffix(name, ".lock") {
+			continue // Lock persistence is checked by TestFileLock.
+		}
+		names = append(names, name)
 	}
 	return names
 }
@@ -39,7 +44,7 @@ func TestJournalCommit(t *testing.T) {
 	if err := os.WriteFile(app, []byte("old app"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	j := JournalFor(app)
+	j := testJournal(t, app)
 	set := []Replacement{stage(t, app, "new app"), stage(t, lib, "new lib")}
 	if err := j.Replace(bg, set, ReplaceOptions{Version: "2", Previous: "1", Pending: true}); err != nil {
 		t.Fatal(err)
@@ -77,7 +82,7 @@ func TestJournalRollbackAfterBoots(t *testing.T) {
 	dir := t.TempDir()
 	app, lib := filepath.Join(dir, "app"), filepath.Join(dir, "lib.dat")
 	must(t, os.WriteFile(app, []byte("old app"), 0o755))
-	j := JournalFor(app)
+	j := testJournal(t, app)
 	if err := j.Replace(bg, []Replacement{stage(t, app, "new app"), stage(t, lib, "new lib")}, ReplaceOptions{Pending: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +113,7 @@ func TestJournalExplicitRollback(t *testing.T) {
 	dir := t.TempDir()
 	app := filepath.Join(dir, "app")
 	must(t, os.WriteFile(app, []byte("old"), 0o755))
-	j := JournalFor(app)
+	j := testJournal(t, app)
 	if err := j.Replace(bg, []Replacement{stage(t, app, "new")}, ReplaceOptions{Pending: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +129,7 @@ func TestJournalImmediate(t *testing.T) {
 	dir := t.TempDir()
 	db := filepath.Join(dir, "rules.db")
 	must(t, os.WriteFile(db, []byte("old"), 0o600))
-	j := JournalFor(db)
+	j := testJournal(t, db)
 	if err := j.Replace(bg, []Replacement{stage(t, db, "new")}, ReplaceOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +154,7 @@ func TestJournalCrashRecovery(t *testing.T) {
 			{Target: a, Staged: ra.Staged, Backup: a + backupSuffix, Trash: a + ".t", Existed: true},
 			{Target: b, Staged: rb.Staged, Backup: b + backupSuffix, Trash: b + ".t", Existed: true},
 		}}
-		j := JournalFor(a)
+		j := testJournal(t, a)
 		data, err := json.Marshal(&st)
 		must(t, err)
 		must(t, os.WriteFile(j.Path, data, 0o600))
@@ -176,7 +181,7 @@ func TestJournalCrashRecovery(t *testing.T) {
 	// Journals are only replaced by rename, so a damaged one is damage
 	// from outside: fail closed.
 	dir := t.TempDir()
-	j := JournalFor(filepath.Join(dir, "x"))
+	j := testJournal(t, filepath.Join(dir, "x"))
 	for _, bad := range []string{"", "\x00\x00", "{bad", "{}"} {
 		must(t, os.WriteFile(j.Path, []byte(bad), 0o600))
 		if _, err := j.Startup(bg, 1); !errors.Is(err, ErrCorruptJournal) {
@@ -192,7 +197,7 @@ func TestJournalCleanup(t *testing.T) {
 	dir := t.TempDir()
 	trash := filepath.Join(dir, "x.selfupdate-trash-1")
 	must(t, os.WriteFile(trash, nil, 0o600))
-	j := JournalFor(filepath.Join(dir, "x"))
+	j := testJournal(t, filepath.Join(dir, "x"))
 	data, err := json.Marshal(&journalState{Phase: phaseCleanup, Files: []journalFile{{Trash: trash}}})
 	must(t, err)
 	must(t, os.WriteFile(j.Path, data, 0o600))
@@ -208,7 +213,7 @@ func TestJournalCleanup(t *testing.T) {
 func TestReplaceValidates(t *testing.T) {
 	dir, other := t.TempDir(), t.TempDir()
 	target := filepath.Join(dir, "app")
-	j := JournalFor(target)
+	j := testJournal(t, target)
 	staged := filepath.Join(other, "new")
 	must(t, os.WriteFile(staged, nil, 0o600))
 	cases := map[string][]Replacement{
@@ -245,7 +250,7 @@ func TestRestoreIdempotent(t *testing.T) {
 	a, b := filepath.Join(dir, "a"), filepath.Join(dir, "b")
 	must(t, os.WriteFile(a, []byte("oldA"), 0o644))
 	must(t, os.WriteFile(b, []byte("oldB"), 0o644))
-	j := JournalFor(a)
+	j := testJournal(t, a)
 	must(t, j.Replace(bg, []Replacement{stage(t, a, "newA"), stage(t, b, "newB")}, ReplaceOptions{Pending: true}))
 	// Restoring b (done first) fails while its backup is unavailable.
 	must(t, os.Rename(b+backupSuffix, b+".hidden"))
@@ -272,9 +277,9 @@ func TestPrepareTouchesNothing(t *testing.T) {
 	dir := t.TempDir()
 	a := filepath.Join(dir, "a")
 	must(t, os.WriteFile(a, []byte("old"), 0o644))
-	j := JournalFor(a)
+	j := testJournal(t, a)
 	must(t, j.Replace(bg, []Replacement{stage(t, a, "old")}, ReplaceOptions{Pending: true}))
-	if _, err := newJournalFile(a, stage(t, a, "new").Staged); err != nil {
+	if _, err := j.newJournalFile(a, stage(t, a, "new").Staged); err != nil {
 		t.Fatal(err)
 	}
 	if err := j.Replace(bg, []Replacement{stage(t, a, "v3")}, ReplaceOptions{}); !errors.Is(err, ErrBusy) {
@@ -290,7 +295,7 @@ func TestRecoverDoesNotCountBoots(t *testing.T) {
 	dir := t.TempDir()
 	a := filepath.Join(dir, "a")
 	must(t, os.WriteFile(a, []byte("old"), 0o644))
-	j := JournalFor(a)
+	j := testJournal(t, a)
 	must(t, j.Replace(bg, []Replacement{stage(t, a, "new")}, ReplaceOptions{Pending: true}))
 	for range 3 {
 		if out, err := j.Recover(bg); err != nil || out.Status != StatusPending || out.Boots != 0 {
@@ -309,7 +314,7 @@ func TestRestoreRefusesAmbiguity(t *testing.T) {
 	dir := t.TempDir()
 	a := filepath.Join(dir, "a")
 	must(t, os.WriteFile(a, []byte("old"), 0o644))
-	j := JournalFor(a)
+	j := testJournal(t, a)
 	must(t, j.Replace(bg, []Replacement{stage(t, a, "new")}, ReplaceOptions{Pending: true}))
 	st, _, err := j.load()
 	must(t, err)
@@ -349,7 +354,7 @@ func TestRollbackFailureInjection(t *testing.T) {
 			must(t, os.WriteFile(p, []byte("old "+n), 0o644))
 			set = append(set, stage(t, p, "new "+n))
 		}
-		j := JournalFor(set[0].Target)
+		j := testJournal(t, set[0].Target)
 		renames, steps := 0, 0
 		swapping := true
 		testHookRename = func(from, _ string) error {
@@ -411,7 +416,7 @@ func TestPeekCleanup(t *testing.T) {
 	dir := t.TempDir()
 	a := filepath.Join(dir, "a")
 	must(t, os.WriteFile(a+".t", []byte("left"), 0o644))
-	j := JournalFor(a)
+	j := testJournal(t, a)
 	must(t, j.save(&journalState{Phase: phaseCleanup, Files: []journalFile{{Target: a, Staged: a + ".s", Backup: a + backupSuffix, Trash: a + ".t"}}}))
 	if out, err := j.Peek(); err != nil || out.Status != StatusCleanup {
 		t.Fatalf("peek: %+v %v", out, err)

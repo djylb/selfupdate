@@ -1,16 +1,13 @@
 package selfupdate
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
-	"os"
-	"path/filepath"
-	"runtime"
 	"slices"
 	"sync"
 	"time"
@@ -136,16 +133,15 @@ type ReplaceOptions struct {
 // paths exist, so it can be repeated after any interruption. While a
 // journal exists no other update can start.
 //
-// Operations on one journal are serialized across goroutines and processes
-// by a lock held only while the operation runs: an operating system file
-// lock (next to the journal, deleted when released) where the system has
-// one, which the kernel drops when its process dies. On js/wasm, wasip1
-// and plan9, which have none, the lock covers this process only. The
-// context of each method bounds only the wait for that lock; a swap that
-// has started is never abandoned half-way.
+// Operations on one journal are serialized by a file lock. The lock files
+// remain in place after release. A method's context bounds the wait for
+// the lock; a swap that has started is never abandoned halfway.
 type Journal struct {
 	// Clock supplies retry deadlines and timers. Nil uses the system clock.
 	Clock timeshim.Clock
+	// FS supplies journal and installation file operations. Nil uses native
+	// OS paths. When set, paths are slash-separated names in FS.
+	FS rt.FS
 	// Path is the journal file.
 	Path string
 	// RenameRetry is how long a rename is retried while another process
@@ -223,11 +219,11 @@ func (j Journal) opLock() string    { return j.Path + ".lock" }
 func (j Journal) stageLock() string { return j.Path + ".stage.lock" }
 
 func (j Journal) withLock(ctx context.Context, fn func() error) error {
-	l, err := lockFile(ctx, j.opLock(), j.Clock)
+	l, err := j.lock(ctx, j.opLock())
 	if err != nil {
 		return err
 	}
-	defer l.unlock()
+	defer closeQuietly(l)
 	step("locked")
 	return fn()
 }
@@ -235,45 +231,13 @@ func (j Journal) withLock(ctx context.Context, fn func() error) error {
 // exists reports whether the journal file exists. Errors other than
 // absence count as existence, so the caller goes on to report them.
 func (j Journal) exists() bool {
-	_, err := os.Lstat(j.Path)
+	_, err := j.lstat(j.Path)
 	return !errors.Is(err, fs.ErrNotExist)
-}
-
-// sweepLocks deletes lock files left by a process that died holding them,
-// if there are any. A lock somebody holds is left alone. The stage lock is
-// swept under the journal lock, under which alone [Journal.Stage] takes
-// it, so a sweep never makes Stage fail.
-func (j Journal) sweepLocks(ctx context.Context) {
-	if !lockFileExists(j.opLock()) && !lockFileExists(j.stageLock()) {
-		return
-	}
-	l, err := tryLockFile(ctx, j.opLock())
-	if err != nil {
-		return // somebody is working on the journal and sweeps after
-	}
-	j.sweepStageLock(ctx)
-	l.unlock()
-}
-
-// sweepStageLock deletes a stage lock file left by a dead stager. The
-// caller holds the journal lock.
-func (j Journal) sweepStageLock(ctx context.Context) {
-	if !lockFileExists(j.stageLock()) {
-		return
-	}
-	if l, err := tryLockFile(ctx, j.stageLock()); err == nil {
-		l.unlock()
-	}
-}
-
-func lockFileExists(p string) bool {
-	_, err := os.Lstat(p)
-	return err == nil
 }
 
 // load reads the journal; ok is false when there is none.
 func (j Journal) load() (st journalState, ok bool, err error) {
-	data, err := os.ReadFile(j.Path)
+	data, err := j.readFile(j.Path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return st, false, nil
 	}
@@ -302,28 +266,23 @@ func (j Journal) save(st *journalState) error {
 }
 
 func (j Journal) remove() error {
-	if err := removeIfExists(j.Path); err != nil {
+	fsys := j.filesystem()
+	if err := fsys.Remove(j.Path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if err := syncDir(filepath.Dir(j.Path)); err != nil {
+	if err := fsys.SyncDir(j.dir(j.Path)); err != nil {
 		return err
 	}
 	step("removed journal")
 	return nil
 }
 
-func (j Journal) publish(name string, data []byte) error {
-	dir := filepath.Dir(name)
-	root, err := rt.OpenOSFS(dir)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = root.Close() }()
-	return rt.Publish(journalFS{OSFS: root, j: j, dir: dir}, filepath.Base(name), bytes.NewReader(data), 0o600)
+func (j Journal) readFile(name string) ([]byte, error) {
+	return j.filesystem().ReadFile(name)
 }
 
 type journalFS struct {
-	*rt.OSFS
+	rt.FS
 	dir string
 	j   Journal
 }
@@ -331,36 +290,16 @@ type journalFS struct {
 func (f journalFS) Replace(from, to string) error {
 	return f.j.retryRename(func() error {
 		if testHookRename != nil {
-			if err := testHookRename(filepath.Join(f.dir, from), filepath.Join(f.dir, to)); err != nil {
+			oldPath, newPath := from, to
+			if f.dir != "" {
+				oldPath, newPath = f.j.join(f.dir, from), f.j.join(f.dir, to)
+			}
+			if err := testHookRename(oldPath, newPath); err != nil {
 				return err
 			}
 		}
-		return f.OSFS.Replace(from, to)
+		return f.FS.Replace(from, to)
 	})
-}
-
-func (f journalFS) SyncDir(name string) error {
-	switch runtime.GOOS {
-	case "js", "wasip1", "plan9":
-		return nil
-	default:
-		return f.OSFS.SyncDir(name)
-	}
-}
-
-// rename moves a staged file or directory within its destination directory.
-func (j Journal) rename(from, to string) error {
-	dir := filepath.Dir(to)
-	if filepath.Dir(from) != dir {
-		return &os.LinkError{Op: "rename", Old: from, New: to, Err: fs.ErrInvalid}
-	}
-	root, err := rt.OpenOSFS(dir)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = root.Close() }()
-	fsys := journalFS{OSFS: root, j: j, dir: dir}
-	return fsys.Replace(filepath.Base(from), filepath.Base(to))
 }
 
 func (j Journal) retryRename(rename func() error) error {
@@ -404,13 +343,14 @@ func transientRename(err error) bool {
 
 // move renames the file at from to the path to and makes the rename durable.
 func (j Journal) move(from, to string) error {
-	if err := j.rename(from, to); err != nil {
+	f := journalFS{FS: j.filesystem(), j: j}
+	if err := f.Replace(from, to); err != nil {
 		return err
 	}
-	if err := syncDir(filepath.Dir(to)); err != nil {
+	if err := f.SyncDir(j.dir(to)); err != nil {
 		return err
 	}
-	step("moved " + filepath.Base(from))
+	step("moved " + j.base(from))
 	return nil
 }
 
@@ -435,7 +375,7 @@ func (j Journal) Replace(ctx context.Context, set []Replacement, opts ReplaceOpt
 		}
 		files := make([]journalFile, 0, len(set))
 		for _, r := range set {
-			f, err := newJournalFile(r.Target, r.Staged)
+			f, err := j.newJournalFile(r.Target, r.Staged)
 			if err != nil {
 				return err
 			}
@@ -453,7 +393,7 @@ func (j Journal) Replace(ctx context.Context, set []Replacement, opts ReplaceOpt
 // Abort is the simplest way. Its methods may be called from any
 // goroutine.
 type Staged struct {
-	lock     *fileLock // nil once ended
+	lock     io.Closer // nil once ended
 	j        Journal
 	files    []journalFile
 	mu       sync.Mutex
@@ -475,7 +415,7 @@ func (j Journal) Stage(ctx context.Context, targets ...string) (*Staged, error) 
 		}
 		files := make([]journalFile, 0, len(targets))
 		for _, t := range targets {
-			f, err := planFile(t, "")
+			f, err := j.planFile(t, "")
 			if err != nil {
 				return err
 			}
@@ -484,17 +424,17 @@ func (j Journal) Stage(ctx context.Context, targets ...string) (*Staged, error) 
 			}
 			files = append(files, f)
 		}
-		// Stage locks are taken and swept under the journal lock, or held by
+		// Stage locks are taken under the journal lock, or held by
 		// a running action for its whole run; held means somebody is at work.
-		sl, err := tryLockFile(ctx, j.stageLock())
-		if errors.Is(err, errLocked) {
+		sl, err := j.tryLock(ctx, j.stageLock())
+		if errors.Is(err, fs.ErrExist) {
 			return ErrBusy
 		}
 		if err != nil {
 			return err
 		}
 		if err := j.save(&journalState{Phase: phaseStaging, Files: files}); err != nil {
-			sl.unlock()
+			closeQuietly(sl)
 			return err
 		}
 		s = &Staged{lock: sl, j: j, files: files}
@@ -532,7 +472,7 @@ func (s *Staged) Replace(ctx context.Context, opts ReplaceOptions) error {
 		}
 		files := make([]journalFile, len(s.files))
 		for i, f := range s.files {
-			nf, err := newJournalFile(f.Target, f.Staged)
+			nf, err := s.j.newJournalFile(f.Target, f.Staged)
 			if err != nil {
 				return err
 			}
@@ -570,7 +510,7 @@ func (s *Staged) Abort(ctx context.Context) error {
 		defer s.end()
 		if s.owned() != nil {
 			// The journal was removed from outside: delete what is ours.
-			return removeStaged(s.files)
+			return s.j.removeStaged(s.files)
 		}
 		return s.j.dropStaging(s.files)
 	})
@@ -579,7 +519,7 @@ func (s *Staged) Abort(ctx context.Context) error {
 // end releases the stage lock, normally under the journal lock.
 func (s *Staged) end() {
 	if s.lock != nil {
-		s.lock.unlock()
+		closeQuietly(s.lock)
 		s.lock = nil
 	}
 }
@@ -597,9 +537,9 @@ func (s *Staged) owned() error {
 	return nil
 }
 
-func removeStaged(files []journalFile) error {
+func (j Journal) removeStaged(files []journalFile) error {
 	for _, f := range files {
-		if err := os.RemoveAll(f.Staged); err != nil {
+		if err := j.removeAll(f.Staged); err != nil {
 			return err
 		}
 	}
@@ -607,7 +547,7 @@ func removeStaged(files []journalFile) error {
 }
 
 func (j Journal) dropStaging(files []journalFile) error {
-	if err := removeStaged(files); err != nil {
+	if err := j.removeStaged(files); err != nil {
 		return err
 	}
 	return j.remove()
@@ -633,19 +573,22 @@ func (j Journal) idle() error {
 }
 
 // planFile fills in the paths of a target in an update.
-func planFile(target, staged string) (journalFile, error) {
-	target, err := filepath.Abs(target)
+func (j Journal) planFile(target, staged string) (journalFile, error) {
+	target, err := j.filePath(target)
 	if err != nil {
 		return journalFile{}, err
 	}
 	if staged == "" {
 		staged = StagingPath(target)
 	}
-	if staged, err = filepath.Abs(staged); err != nil {
+	if staged, err = j.filePath(staged); err != nil {
 		return journalFile{}, err
 	}
-	if filepath.Dir(staged) != filepath.Dir(target) {
+	if j.dir(staged) != j.dir(target) {
 		return journalFile{}, fmt.Errorf("selfupdate: %s is not staged next to %s", staged, target)
+	}
+	if target == "." || staged == "." {
+		return journalFile{}, fs.ErrInvalid
 	}
 	return journalFile{
 		Target: target,
@@ -657,33 +600,45 @@ func planFile(target, staged string) (journalFile, error) {
 
 // newJournalFile plans a replacement and checks its files. It changes
 // nothing but the staged file's permissions and owner.
-func newJournalFile(target, staged string) (journalFile, error) {
-	f, err := planFile(target, staged)
+func (j Journal) newJournalFile(target, staged string) (journalFile, error) {
+	f, err := j.planFile(target, staged)
 	if err != nil {
 		return journalFile{}, err
 	}
-	return f, prepare(&f)
+	return f, j.prepare(&f)
 }
 
-func prepare(f *journalFile) error {
-	sfi, err := os.Lstat(f.Staged)
+func (j Journal) prepare(f *journalFile) error {
+	sfi, err := j.lstat(f.Staged)
 	if err != nil {
 		return err
 	}
 	if !sfi.Mode().IsRegular() && !sfi.IsDir() {
 		return fmt.Errorf("selfupdate: staged %s is neither a regular file nor a directory", f.Staged)
 	}
-	fi, err := os.Lstat(f.Target)
+	fi, err := j.lstat(f.Target)
 	switch {
 	case err == nil:
 		if fi.Mode().Type() != sfi.Mode().Type() {
 			return fmt.Errorf("selfupdate: %s and %s are not of the same kind", f.Target, f.Staged)
 		}
 		f.Existed = true
-		if err = os.Chmod(f.Staged, fi.Mode().Perm()); err != nil {
-			return err
+		fsys := j.filesystem()
+		if metadata, ok := fsys.(interface {
+			Chmod(name string, mode fs.FileMode) error
+		}); ok {
+			if err = metadata.Chmod(f.Staged, fi.Mode().Perm()); err != nil {
+				return err
+			}
+		} else if sfi.Mode().Perm() != fi.Mode().Perm() {
+			return &fs.PathError{Op: "chmod", Path: f.Staged, Err: errors.ErrUnsupported}
 		}
-		return copyOwner(f.Staged, fi)
+		if owner, ok := fsys.(interface {
+			CopyOwner(name string, info fs.FileInfo) error
+		}); ok {
+			return owner.CopyOwner(f.Staged, fi)
+		}
+		return nil
 	case errors.Is(err, fs.ErrNotExist):
 		return nil
 	}
@@ -699,7 +654,7 @@ func (j Journal) apply(st *journalState, opts ReplaceOptions) error {
 		}
 		// A backup with no journal is stale: an earlier cleanup could not
 		// delete it. Nobody else can own it while the lock is held.
-		if err := os.RemoveAll(f.Backup); err != nil {
+		if err := j.removeAll(f.Backup); err != nil {
 			return fmt.Errorf("selfupdate: stale backup: %w", err)
 		}
 	}
@@ -730,8 +685,8 @@ func (j Journal) swap(f journalFile) error {
 	return j.move(f.Staged, f.Target)
 }
 
-func exists(p string) (bool, error) {
-	_, err := os.Lstat(p)
+func (j Journal) fileExists(p string) (bool, error) {
+	_, err := j.lstat(p)
 	if err == nil {
 		return true, nil
 	}
@@ -773,7 +728,7 @@ func (j Journal) restore(st *journalState) error {
 func (j Journal) restoreFile(f journalFile) error {
 	var have [4]bool
 	for i, p := range []string{f.Backup, f.Target, f.Staged, f.Trash} {
-		ok, err := exists(p)
+		ok, err := j.fileExists(p)
 		if err != nil {
 			return err
 		}
@@ -820,10 +775,10 @@ func (j Journal) cleanup(st *journalState) error {
 			if p == "" {
 				continue
 			}
-			if os.RemoveAll(p) != nil {
+			if j.removeAll(p) != nil {
 				left = true
 			} else {
-				step("removed " + filepath.Base(p))
+				step("removed " + j.base(p))
 			}
 		}
 	}
@@ -866,9 +821,7 @@ func (j Journal) Peek() (Outcome, error) {
 //   - a pending update is reported (StatusPending) and left alone.
 //
 // It returns [ErrBusy] while a live [Staged] (in this or another process)
-// holds the journal. With no journal it only looks for it and for lock
-// files left by a dead process, which it tries to delete; it needs no
-// write access then, so it is cheap on every start.
+// holds the journal. An absent journal requires no write access.
 func (j Journal) Recover(ctx context.Context) (Outcome, error) {
 	return j.recover(ctx, 0)
 }
@@ -885,12 +838,10 @@ func (j Journal) Startup(ctx context.Context, maxBoots int) (Outcome, error) {
 
 func (j Journal) recover(ctx context.Context, maxBoots int) (Outcome, error) {
 	if !j.exists() {
-		j.sweepLocks(ctx)
 		return Outcome{Status: StatusIdle}, nil
 	}
 	var out Outcome
 	err := j.withLock(ctx, func() error {
-		defer j.sweepStageLock(ctx) // a stage lock file left by a dead stager
 		st, ok, err := j.load()
 		if err != nil || !ok {
 			return err
@@ -901,14 +852,14 @@ func (j Journal) recover(ctx context.Context, maxBoots int) (Outcome, error) {
 			out = Outcome{}
 			return j.cleanup(&st)
 		case phaseStaging:
-			sl, err := tryLockFile(ctx, j.stageLock())
-			if errors.Is(err, errLocked) {
+			sl, err := j.tryLock(ctx, j.stageLock())
+			if errors.Is(err, fs.ErrExist) {
 				return ErrBusy
 			}
 			if err != nil {
 				return err
 			}
-			defer sl.unlock()
+			defer closeQuietly(sl)
 			out = Outcome{}
 			return j.dropStaging(st.Files)
 		case phasePending:
@@ -987,26 +938,30 @@ func (j Journal) Rollback(ctx context.Context) error {
 	})
 }
 
-func removeIfExists(p string) error {
-	if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	return nil
-}
-
 // CheckWritable reports whether files can be created and renamed in dir,
 // as replacing a file there requires.
 func CheckWritable(dir string) error {
-	f, err := os.CreateTemp(dir, ".selfupdate-probe-*")
-	if err != nil {
-		return fmt.Errorf("selfupdate: directory %s is not writable: %w", dir, err)
+	return (Journal{}).checkWritable(dir)
+}
+
+func (j Journal) checkWritable(dir string) error {
+	fsys := j.filesystem()
+	for {
+		name := j.join(dir, ".selfupdate-probe-"+rand.Text())
+		f, err := fsys.Create(name, 0o600)
+		if errors.Is(err, fs.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("selfupdate: directory %s is not writable: %w", dir, err)
+		}
+		if err := f.Close(); err != nil {
+			return errors.Join(err, fsys.Remove(name))
+		}
+		moved := name + ".renamed"
+		if err := fsys.Replace(name, moved); err != nil {
+			return errors.Join(fmt.Errorf("selfupdate: cannot rename in %s: %w", dir, err), fsys.Remove(name))
+		}
+		return fsys.Remove(moved)
 	}
-	name := f.Name()
-	err = f.Close()
-	moved := name + ".renamed"
-	if rerr := os.Rename(name, moved); rerr != nil {
-		_ = os.Remove(name)
-		return fmt.Errorf("selfupdate: cannot rename in %s: %w", dir, rerr)
-	}
-	return errors.Join(err, os.Remove(moved))
 }

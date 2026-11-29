@@ -25,16 +25,3 @@ func copyOwner(p string, fi fs.FileInfo) error {
 	}
 	return err
 }
-
-// syncDir makes renames in dir durable.
-func syncDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	err = d.Sync()
-	if errors.Is(err, syscall.EINVAL) || errors.Is(err, errors.ErrUnsupported) {
-		err = nil // file systems that cannot sync directories
-	}
-	return errors.Join(err, d.Close())
-}

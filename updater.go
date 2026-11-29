@@ -256,6 +256,9 @@ func (u *Updater) journal() (Journal, error) {
 	if j.Clock == nil {
 		j.Clock = u.Clock
 	}
+	if !j.osPaths() && j.Path == "" {
+		return Journal{}, errors.New("selfupdate: journal path required with a custom filesystem")
+	}
 	if j.Path != "" {
 		return j, nil
 	}
@@ -278,7 +281,8 @@ func (u *Updater) state() (State, error) {
 	if err != nil {
 		return nil, err
 	}
-	return fileState{path: defaultStatePath(j), clock: u.Clock}, nil
+	j.Path = defaultStatePath(j)
+	return fileState{journal: j}, nil
 }
 
 // fetchState advances replay protection and loads routing state for a
@@ -752,6 +756,17 @@ func (u *Updater) files(c *Candidate) ([]File, error) {
 			return nil, err
 		}
 	}
+	if !u.Journal.osPaths() {
+		if len(selected) == 0 {
+			return nil, errors.New("selfupdate: file targets required with a custom filesystem")
+		}
+		for _, file := range selected {
+			if _, err := u.Journal.filePath(file.Target); err != nil {
+				return nil, err
+			}
+		}
+		return slices.Clone(selected), nil
+	}
 	exe, err := executable(u.Executable)
 	if err != nil && (len(selected) == 0 || !allAbs(selected)) {
 		return nil, err
@@ -835,7 +850,7 @@ func (u *Updater) install(ctx context.Context, c *Candidate, pending bool) (err 
 		return ErrBusy
 	}
 	for _, f := range files {
-		if err = CheckWritable(filepath.Dir(f.Target)); err != nil {
+		if err = j.checkWritable(j.dir(f.Target)); err != nil {
 			return err
 		}
 	}
@@ -888,18 +903,18 @@ func (u *Updater) install(ctx context.Context, c *Candidate, pending bool) (err 
 		members = append(members, Member{Name: fl.Member, Path: p, Mode: fl.Mode})
 	}
 	if len(members) > 0 {
-		if err := Extract(ctx, f, a.Size, a.Format, members, u.Extract); err != nil {
+		if err := extract(ctx, f, a.Size, a.Format, members, u.Extract, j); err != nil {
 			return err
 		}
 	}
 	for _, c := range copies {
-		if err := copyStaged(c[0], c[1]); err != nil {
+		if err := j.copyStaged(c[0], c[1]); err != nil {
 			return err
 		}
 	}
 	for i, p := range staged.Paths() {
 		if fl := files[i]; fl.Dir {
-			if err := ExtractDir(ctx, f, a.Size, a.Format, fl.Member, p, u.Extract); err != nil {
+			if err := extractDir(ctx, f, a.Size, a.Format, fl.Member, p, u.Extract, j); err != nil {
 				return err
 			}
 		}
@@ -945,11 +960,16 @@ func (u *Updater) install(ctx context.Context, c *Candidate, pending bool) (err 
 // ends with the download, and whoever comes next verifies and reuses the file.
 func (u *Updater) downloadShared(ctx context.Context, c *Candidate, dst string) (*os.File, error) {
 	if u.DownloadDir != "" {
-		l, err := lockFile(ctx, dst+".lock", u.Clock)
+		j := u.Journal
+		if !j.osPaths() {
+			j.FS = nil // Downloads are OS files, outside the installation filesystem.
+		}
+		j.Clock = u.Clock
+		l, err := j.lock(ctx, dst+".lock")
 		if err != nil {
 			return nil, err
 		}
-		defer l.unlock()
+		defer closeQuietly(l)
 	}
 	return c.resolution.Download(ctx, dst, DownloadOptions{Progress: u.Progress})
 }
@@ -988,14 +1008,14 @@ func (u *Updater) runAction(ctx context.Context, c *Candidate, kind string, st S
 	if err != nil {
 		return err
 	}
-	l, err := tryLockFile(ctx, j.stageLock())
-	if errors.Is(err, errLocked) {
+	l, err := j.tryLock(ctx, j.stageLock())
+	if errors.Is(err, fs.ErrExist) {
 		return ErrBusy
 	}
 	if err != nil {
 		return err
 	}
-	defer l.unlock()
+	defer closeQuietly(l)
 	// The journal was checked before the download: a swap may have come since.
 	out, err := j.Peek()
 	if err != nil {
@@ -1064,17 +1084,17 @@ func clearHandoff(ctx context.Context, st State) error {
 
 // copyStaged copies the staged file from to the staging path to, with the
 // same permission bits. Like extraction it never replaces an existing file.
-func copyStaged(from, to string) error {
-	in, err := os.Open(from)
+func (j Journal) copyStaged(from, to string) error {
+	in, err := j.filesystem().Open(from)
 	if err != nil {
 		return err
 	}
 	defer closeQuietly(in)
-	fi, err := in.Stat()
+	fi, err := j.filesystem().Stat(from)
 	if err != nil {
 		return err
 	}
-	return writeLimited(to, fi.Mode().Perm(), in, fi.Size())
+	return j.writeLimited(to, fi.Mode().Perm(), in, fi.Size())
 }
 
 // downloadKey names the download file after the content, so a resumed

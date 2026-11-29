@@ -18,6 +18,3 @@ var transientRenameErrors = []error{syscall.ERROR_ACCESS_DENIED, errSharingViola
 
 // copyOwner is a no-op: a new file inherits the ACL of its directory.
 func copyOwner(string, fs.FileInfo) error { return nil }
-
-// syncDir is a no-op: NTFS journals renames itself.
-func syncDir(string) error { return nil }

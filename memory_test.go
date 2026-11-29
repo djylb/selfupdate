@@ -47,10 +47,10 @@ func memUpdater(t *testing.T, dir string, m *Manifest, current string) *Updater 
 	k := newTestKey(t)
 	return &Updater{
 		Sources: []Source{memSource{doc: mustSign(t, m, k), data: memData(m)}},
-		State:   FileState(filepath.Join(dir, "state.json")),
+		State:   testFileState(t, filepath.Join(dir, "state.json")),
 		Trust:   k.trust(), Product: "app", Name: "app", Current: current, Platform: Platform{OS: "linux", Arch: "amd64"},
 		Clock: timeshim.NewFake(testNow), Executable: filepath.Join(dir, "app"),
-		Journal: Journal{Path: filepath.Join(dir, "journal.json")},
+		Journal: testDisk(t, filepath.Join(dir, "journal.json")),
 		Files:   []File{{Target: filepath.Join(dir, "target")}},
 	}
 }

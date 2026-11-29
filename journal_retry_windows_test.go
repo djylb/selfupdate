@@ -27,7 +27,7 @@ func TestJournalRenameBackoff(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- journal.rename("source", "destination") }()
+	go func() { done <- journal.move("source", "destination") }()
 	for _, d := range []int{10, 20, 40, 5} {
 		at := clock.Now().Add(time.Duration(d) * time.Millisecond)
 		if err := clock.WaitDeadline(ctx, at); err != nil {
@@ -50,7 +50,7 @@ func TestJournalRenameBackoff(t *testing.T) {
 	}
 
 	testHookRename = func(_, _ string) error { return errInjected }
-	if err := journal.rename("source", "destination"); !errors.Is(err, errInjected) {
+	if err := journal.move("source", "destination"); !errors.Is(err, errInjected) {
 		t.Fatalf("non-transient rename = %v", err)
 	}
 	if deadlines := clock.Deadlines(); len(deadlines) != 0 {

@@ -8,5 +8,3 @@ import "io/fs"
 var transientRenameErrors []error
 
 func copyOwner(string, fs.FileInfo) error { return nil }
-
-func syncDir(string) error { return nil }

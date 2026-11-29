@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,7 +30,7 @@ func canRunChildren() bool {
 // helperHold takes the lock at path, reports it on stdout and waits to be
 // killed: hold <path>.
 func helperHold(path string) error {
-	l, err := lockFile(bg, path, nil)
+	l, err := (Journal{}).lock(bg, path)
 	if err != nil {
 		return err
 	}
@@ -44,34 +45,41 @@ func helperHold(path string) error {
 // helperTryLock tries the lock at path once and prints "locked" or
 // "busy": trylock <path>.
 func helperTryLock(path string) error {
-	l, err := tryLockFile(bg, path)
-	if errors.Is(err, errLocked) {
+	l, err := (Journal{}).tryLock(bg, path)
+	if errors.Is(err, fs.ErrExist) {
 		_, err = fmt.Println("busy")
 		return err
 	}
 	if err != nil {
 		return err
 	}
-	l.unlock()
+	closeQuietly(l)
 	_, err = fmt.Println("locked")
 	return err
 }
 
 func TestFileLock(t *testing.T) {
+	if runtime.GOOS == "js" {
+		p := filepath.Join(t.TempDir(), "x.lock")
+		if _, err := (Journal{}).lock(t.Context(), p); !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("OS lock on js: %v", err)
+		}
+		return
+	}
 	p := filepath.Join(t.TempDir(), "x.lock")
-	l, err := lockFile(bg, p, nil)
+	l, err := (Journal{}).lock(bg, p)
 	must(t, err)
-	if _, err := tryLockFile(bg, p); !errors.Is(err, errLocked) {
+	if _, err := (Journal{}).tryLock(bg, p); !errors.Is(err, fs.ErrExist) {
 		t.Fatalf("second lock: %v", err)
 	}
 	ctx, cancel := context.WithTimeout(bg, 20*time.Millisecond)
 	defer cancel()
-	if _, err := lockFile(ctx, p, nil); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := (Journal{}).lock(ctx, p); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("lock wait: %v", err)
 	}
-	l.unlock()
-	if _, err := os.Lstat(p); err == nil {
-		t.Error("lock file left")
+	closeQuietly(l)
+	if _, err := os.Stat(p); err != nil {
+		t.Fatalf("persistent lock file: %v", err)
 	}
 	// Many goroutines take turns; none sees another inside.
 	var wg sync.WaitGroup
@@ -79,7 +87,7 @@ func TestFileLock(t *testing.T) {
 	var mu sync.Mutex
 	for range 16 {
 		wg.Go(func() {
-			l, err := lockFile(bg, p, nil)
+			l, err := (Journal{}).lock(bg, p)
 			if err != nil {
 				t.Error(err)
 				return
@@ -95,18 +103,12 @@ func TestFileLock(t *testing.T) {
 			mu.Lock()
 			inside--
 			mu.Unlock()
-			l.unlock()
+			closeQuietly(l)
 		})
 	}
 	wg.Wait()
 	if entered != 16 {
 		t.Fatalf("entered %d", entered)
-	}
-	localLocks.Lock()
-	n := len(localLocks.m)
-	localLocks.Unlock()
-	if n != 0 {
-		t.Errorf("%d local locks left", n)
 	}
 }
 
@@ -120,7 +122,7 @@ func TestLockOfDeadProcess(t *testing.T) {
 	dir := t.TempDir()
 	a := filepath.Join(dir, "a")
 	must(t, os.WriteFile(a, []byte("old"), 0o644))
-	j := JournalFor(a)
+	j := testJournal(t, a)
 	must(t, j.Replace(bg, []Replacement{stage(t, a, "new")}, ReplaceOptions{Pending: true}))
 	self, eerr := os.Executable()
 	must(t, eerr)
@@ -197,7 +199,7 @@ func TestConcurrentRecover(t *testing.T) {
 	dir := t.TempDir()
 	a := filepath.Join(dir, "a")
 	must(t, os.WriteFile(a, []byte("old"), 0o644))
-	j := JournalFor(a)
+	j := testJournal(t, a)
 	run := func() {
 		var wg sync.WaitGroup
 		for range 16 {
@@ -224,7 +226,7 @@ func TestStartupReadOnly(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "ro")
 	must(t, os.Mkdir(dir, 0o555))
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
-	j := JournalFor(filepath.Join(dir, "app"))
+	j := testJournal(t, filepath.Join(dir, "app"))
 	if out, err := j.Startup(bg, 1); err != nil || out.Status != StatusIdle {
 		t.Fatalf("startup: %+v %v", out, err)
 	}
@@ -237,7 +239,7 @@ func TestStaged(t *testing.T) {
 	dir := t.TempDir()
 	a, b := filepath.Join(dir, "a"), filepath.Join(dir, "b")
 	must(t, os.WriteFile(a, []byte("old"), 0o644))
-	j := JournalFor(a)
+	j := testJournal(t, a)
 	s, err := j.Stage(bg, a, b)
 	must(t, err)
 	for _, p := range s.Paths() {
@@ -287,7 +289,7 @@ func TestReplaceDirectory(t *testing.T) {
 	web := filepath.Join(dir, "web")
 	must(t, os.MkdirAll(filepath.Join(web, "old"), 0o755))
 	must(t, os.WriteFile(filepath.Join(web, "old", "index.html"), []byte("old"), 0o644))
-	j := JournalFor(filepath.Join(dir, "app"))
+	j := testJournal(t, filepath.Join(dir, "app"))
 	s, err := j.Stage(bg, web)
 	must(t, err)
 	data := tarGz(t, true, tarEntry{name: "site/index.html", body: "new"}, tarEntry{name: "site/css/a.css", body: "c"})
@@ -315,18 +317,18 @@ func TestReplaceDirectory(t *testing.T) {
 func TestStagedAbortContext(t *testing.T) {
 	dir := t.TempDir()
 	a := filepath.Join(dir, "a")
-	j := JournalFor(a)
+	j := testJournal(t, a)
 	s, err := j.Stage(bg, a)
 	must(t, err)
 	must(t, os.WriteFile(s.Paths()[0], []byte("new"), 0o644))
-	l, err := lockFile(bg, j.opLock(), nil)
+	l, err := j.lock(bg, j.opLock())
 	must(t, err)
 	ctx, cancel := context.WithTimeout(bg, 20*time.Millisecond)
 	defer cancel()
 	if err := s.Abort(ctx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("abort: %v", err)
 	}
-	l.unlock()
+	closeQuietly(l)
 	must(t, s.Abort(bg)) // ended already
 	if out, err := j.Recover(bg); err != nil || out.Status != StatusIdle {
 		t.Fatalf("recover: %+v %v", out, err)
@@ -336,46 +338,8 @@ func TestStagedAbortContext(t *testing.T) {
 	}
 }
 
-// TestSweepDoesNotFailStage is a regression test: Recover swept a stage
-// lock file left by a dead stager without the journal lock, so a Stage
-// running meanwhile found the stage lock held and failed with ErrBusy.
-func TestSweepDoesNotFailStage(t *testing.T) {
-	dir := t.TempDir()
-	a := filepath.Join(dir, "a")
-	j := JournalFor(a)
-	stop := make(chan struct{})
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-			// A dead stager's lock file, which every Recover sweeps.
-			if f, err := os.OpenFile(j.stageLock(), os.O_CREATE|os.O_RDWR, 0o600); err == nil {
-				closeQuietly(f)
-			}
-			if _, err := j.Recover(bg); err != nil && !errors.Is(err, ErrBusy) {
-				t.Error(err)
-			}
-		}
-	})
-	for range 300 {
-		s, err := j.Stage(bg, a)
-		if err != nil {
-			t.Error(err)
-			break
-		}
-		must(t, s.Abort(bg))
-	}
-	close(stop)
-	wg.Wait()
-}
-
 // TestLockFileIdentity checks that two paths to one lock file (here a
-// hard link) exclude each other within one process, also where locks
-// belong to the process (fcntl).
+// hard link) exclude each other within one process.
 func TestLockFileIdentity(t *testing.T) {
 	switch runtime.GOOS {
 	case "js", "wasip1", "plan9":
@@ -383,17 +347,17 @@ func TestLockFileIdentity(t *testing.T) {
 	}
 	dir := t.TempDir()
 	p, q := filepath.Join(dir, "x.lock"), filepath.Join(dir, "y.lock")
-	l, err := lockFile(bg, p, nil)
+	l, err := (Journal{}).lock(bg, p)
 	must(t, err)
 	if err = os.Link(p, q); err != nil {
-		l.unlock()
+		closeQuietly(l)
 		t.Skip(err)
 	}
-	if _, err = tryLockFile(bg, q); !errors.Is(err, errLocked) {
+	if _, err = (Journal{}).tryLock(bg, q); !errors.Is(err, fs.ErrExist) {
 		t.Fatalf("lock through a second path: %v", err)
 	}
 	// Closing the file of the failed attempt must not have dropped the
-	// lock, which fcntl does to every lock of the process on the file.
+	// lock, held by the first opener.
 	if canRunChildren() {
 		self, eerr := os.Executable()
 		must(t, eerr)
@@ -404,8 +368,8 @@ func TestLockFileIdentity(t *testing.T) {
 			t.Errorf("other process: %q %v", out, oerr)
 		}
 	}
-	l.unlock()
-	l2, err := tryLockFile(bg, q)
+	closeQuietly(l)
+	l2, err := (Journal{}).tryLock(bg, q)
 	must(t, err)
-	l2.unlock()
+	closeQuietly(l2)
 }

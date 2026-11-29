@@ -283,8 +283,8 @@ case selfupdate.StatusRolledBack:
 back. Only real starts should count: runs that do not exercise the program,
 such as `--version` or `--help`, should call `Recover` instead, which
 finishes interrupted work but leaves a pending update's count alone. With
-no update in flight both only look for the journal and for lock files a
-dead process left, which they try to delete: they need no write access. Committing after the process has run for a
+no journal, both are read-only. Keep the journal lock files in place.
+Committing after the process has run for a
 while, or after it has served its first request, is common. The context
 bounds only the wait for another process's journal operation.
 
@@ -434,14 +434,20 @@ restore from the `*.selfupdate-old` backups by hand and delete it.
 
 ## Platform support
 
-All Go targets build. File replacement and journaling work everywhere a
-file system is available. Locks use `flock` on most Unix systems, `fcntl`
-on Solaris, illumos and AIX (where the library also keeps two opens of one
-lock file in one process apart, since `fcntl` locks belong to the process), and `LockFileEx` on Windows; js/wasm, wasip1
-and plan9 have no usable file locks, so there locks only exclude the
-goroutines of one process: run one updating instance at a time. `Relaunch`
-returns `errors.ErrUnsupported` where processes cannot be started (js/wasm,
-wasip1, plan9).
+Use `JournalFor(target)` with native OS paths. To install into a custom
+filesystem, set `Journal.FS` and use slash-separated names relative to
+that filesystem's root for the journal and every target. `Stage` returns
+names in the same filesystem. An updater using a custom filesystem
+requires explicit targets and puts its default state next to the journal.
+A shared download directory is an OS path.
+
+Directory extraction needs a filesystem with `MkdirAll`. To replace an
+entry whose permissions differ from those of the staged entry, supply a
+filesystem with `Chmod` or stage the new entry with matching permissions.
+On systems whose OS file locking reports `errors.ErrUnsupported`, supply
+a filesystem with an exclusive lock implementation.
+
+`Relaunch` returns `errors.ErrUnsupported` on js/wasm, wasip1 and plan9.
 
 ## License
 
