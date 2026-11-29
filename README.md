@@ -141,6 +141,9 @@ installation, or `Upgrade` with the current version and policy in a `Query`.
 Set `Platform.Variant` for variant-specific artifacts, and select an image
 with `KindImage`. Use the returned digest reference with your registry
 client, or call `Resolution.Download` for file and archive artifacts.
+Use `format` to describe files (`raw`, `gz`) and archives (`tar`, `tar.gz`,
+`zip`). Omit `kind` for these artifacts. For a container image, set
+`"kind": 2` (`KindImage`) and omit `format`.
 In manifest JSON, write variant-specific architectures as `"arch": "arm/v7"`.
 List a separate `"arch": "arm"` artifact when publishing for clients that
 request the base architecture.

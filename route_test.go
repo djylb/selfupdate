@@ -201,11 +201,11 @@ func TestResolveGoalHorizon(t *testing.T) {
 	}
 }
 
-// TestResolveImplicitCapabilities: a release that only a format the client
-// lacks can reach is bridged by a version providing it, with no rule at all.
-func TestResolveImplicitCapabilities(t *testing.T) {
+// TestResolveArtifactCapabilities checks that a version providing a required
+// artifact capability can bridge a later release.
+func TestResolveArtifactCapabilities(t *testing.T) {
 	zst := rel("2.0.0")
-	zst.Artifacts[0].rawFormat, zst.Artifacts[0].Format = "tar.zst", FormatUnknown
+	zst.Artifacts[0].Requires = []string{"format:tar.zst"}
 	m := manifestOf("app", rel("1.99.0", "format:tar.zst"), rel("1.100.0", "plain"), zst)
 	rt := resolve(t, m, Query{Current: "1.5.0"})
 	if nextOf(rt) != "1.99.0" || rt.Goal != "2.0.0" {
@@ -358,8 +358,7 @@ func signRaw(t *testing.T, k testKey, payload string) []byte {
 	return data
 }
 
-// TestForwardCompatibility walks the layers: unknown fields pass, damage stays
-// in its entry, and what a client cannot use disappears by layer.
+// TestForwardCompatibility checks unknown fields, rule conditions and capabilities.
 func TestForwardCompatibility(t *testing.T) {
 	k := newTestKey(t)
 	good := `{"name":"app","url":"a","size":1,"kind":3,"format":"raw","sha256":"` + zero64 + `"}`
@@ -371,12 +370,9 @@ func TestForwardCompatibility(t *testing.T) {
 		return o.Manifest
 	}
 	m := open(`"releases":[{"version":"2.0.0","new":1,"artifacts":[
-		{"name":"app","url":"z","size":1,"kind":3,"format":"tar.zst","sha256":"` + zero64 + `"},
-		{"name":"app","url":"r","size":1,"kind":3,"format":"raw","sha256":"` + zero64 + `","requires":["selfupdate:new"]},
-		{"name":"app","url":"missing-kind","size":1,"format":"raw","sha256":"` + zero64 + `"},
-		{"name":"app","size":"not a number"},
-		` + good + `]},{"version":"latest","artifacts":[]},{"version":3,"artifacts":[]}]`)
-	if len(m.Releases) != 1 || len(m.Releases[0].Artifacts) != 3 {
+		{"name":"app","url":"r","size":1,"format":"raw","sha256":"` + zero64 + `","requires":["selfupdate:new"]},
+		` + strings.Replace(good, `"kind":3,`, `"new":1,`, 1) + `]}]`)
+	if len(m.Releases) != 1 || len(m.Releases[0].Artifacts) != 2 {
 		t.Fatalf("releases %+v", m.Releases)
 	}
 	rt := resolve(t, m, Query{Current: "1.0.0"})

@@ -1,9 +1,12 @@
 package selfupdate
 
 import (
+	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -20,18 +23,10 @@ func TestLegacyManifestInterop(t *testing.T) {
 	}
 
 	key := newTestKey(t)
-	file := artifactFor("app", "app.bin", FormatRaw, []byte("release data"))
-	file.OS, file.Arch = "linux", "arm"
-	variant := file
-	variant.Variant, variant.URL = "v7", "app-v7.bin"
-	image := file
-	image.Kind, image.Image, image.URL, image.Format, image.SHA512 = KindImage, "images/app", "", FormatUnknown, ""
-	m := manifestOf("app", Release{Version: "2.0.0", Artifacts: []Artifact{image, variant, file}})
-	signed := mustSign(t, m, key)
-
 	dir := t.TempDir()
 	must(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module legacyclient\n\ngo 1.26\n"), 0o600))
-	must(t, os.WriteFile(filepath.Join(dir, "manifest.json"), signed, 0o600))
+	keyFile := filepath.Join(dir, "private.key")
+	must(t, os.WriteFile(keyFile, []byte(FormatPrivateKey(key.priv)), 0o600))
 	must(t, os.WriteFile(filepath.Join(dir, "public.key"), key.pub, 0o600))
 	// The source fixture is from 165eed6. Only the format definitions
 	// needed by the manifest reader are copied from the archive code.
@@ -43,12 +38,60 @@ func TestLegacyManifestInterop(t *testing.T) {
 		must(t, readErr)
 		must(t, os.WriteFile(filepath.Join(dir, strings.TrimSuffix(file.Name(), ".txt")), source, 0o600))
 	}
-	cmd := exec.CommandContext(t.Context(), goCmd, "test", "-v", "-timeout="+(30*time.Second).String(), ".")
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GOWORK=off")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("legacy client: %v\n%s", err, out)
+	run := func(dir string, args ...string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, goCmd, args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GOWORK=off")
+		out, runErr := cmd.CombinedOutput()
+		if runErr != nil {
+			t.Fatalf("go %v: %v\n%s", args, runErr, out)
+		}
+		t.Logf("go %v\n%s", args, out)
 	}
-	t.Logf("legacy client:\n%s", out)
+	run(dir, "test", "-v", "-run=^TestSignHistory$", ".")
+	oldFile := filepath.Join(dir, "history.json")
+	var old envelope
+	must(t, json.Unmarshal([]byte(readFile(t, oldFile)), &old))
+	if strings.Contains(string(old.Payload), `"kind"`) {
+		t.Fatal("legacy signer emitted kind")
+	}
+	want, err := DecodeManifest(old.Payload)
+	must(t, err)
+	if len(want.Releases) != 4 {
+		t.Fatalf("legacy signer emitted %d releases", len(want.Releases))
+	}
+
+	merged := filepath.Join(dir, "merged.json")
+	run(".", "run", "./cmd/selfupdate", "verify", "-pub", FormatPublicKey(key.pub), "-in", oldFile, "-out", merged)
+	m, err := DecodeManifest([]byte(readFile(t, merged)))
+	must(t, err)
+	if !reflect.DeepEqual(m.Releases, want.Releases) {
+		t.Fatalf("verify -out changed history: got %+v, want %+v", m.Releases, want.Releases)
+	}
+	file := artifactFor("app", "app.bin", FormatRaw, []byte("release data"))
+	file.OS, file.Arch = "linux", "arm"
+	variant := file
+	variant.Variant, variant.URL = "v7", "app-v7.bin"
+	image := file
+	image.Kind, image.Image, image.URL, image.Format, image.SHA512 = KindImage, "images/app", "", FormatUnknown, ""
+	m.Releases = append(m.Releases, Release{Version: "0.35.7", Artifacts: []Artifact{image, variant, file}})
+	payload, err := json.Marshal(m)
+	must(t, err)
+	must(t, os.WriteFile(merged, payload, 0o600))
+	signed := filepath.Join(dir, "manifest.json")
+	run(".", "run", "./cmd/selfupdate", "sign", "-key", keyFile, "-in", merged, "-out", signed)
+
+	var env envelope
+	must(t, json.Unmarshal([]byte(readFile(t, signed)), &env))
+	mergedManifest, err := DecodeManifest(env.Payload)
+	must(t, err)
+	opened, err := OpenManifest([]byte(readFile(t, signed)), key.trust(), mergedManifest.Published)
+	must(t, err)
+	if got := opened.Manifest.Releases; len(got) != 5 || !reflect.DeepEqual(got[:4], want.Releases) {
+		t.Fatalf("re-sign changed history: got %+v, want %+v", got, want.Releases)
+	}
+	run(dir, "test", "-v", "-run=^TestReadManifest$", ".")
 }

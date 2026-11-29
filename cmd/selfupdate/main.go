@@ -165,10 +165,6 @@ func artifact(args []string, _ io.Reader, stdout io.Writer) error {
 		return fmt.Errorf("artifact: -format %v, but the name %s implies %v", format, file, implied)
 	}
 	a.Format = format
-	a.Kind = selfupdate.KindArchive
-	if format == selfupdate.FormatRaw {
-		a.Kind = selfupdate.KindFile
-	}
 	if a.URL == "" {
 		a.URL = filepath.Base(file)
 	}
@@ -253,7 +249,7 @@ func addToManifest(path, version, channel, notes string, provides []string, a se
 	}
 	overlaps := func(x, y string) bool { return x == "" || y == "" || x == y }
 	for _, o := range r.Artifacts {
-		if o.Name == a.Name && o.Format == a.Format && o.Kind == a.Kind && o.Variant == a.Variant && overlaps(o.OS, a.OS) && overlaps(o.Arch, a.Arch) {
+		if o.Name == a.Name && o.Format == a.Format && o.Variant == a.Variant && overlaps(o.OS, a.OS) && overlaps(o.Arch, a.Arch) {
 			return fmt.Errorf("artifact: release %s already has a %v artifact %s for %s/%s", r.Version, o.Format, o.Name, o.OS, o.Arch)
 		}
 	}

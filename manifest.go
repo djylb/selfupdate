@@ -157,13 +157,12 @@ type Artifact struct {
 	// required; when both are present both are checked.
 	SHA256 string `json:"sha256,omitempty"`
 	SHA512 string `json:"sha512,omitempty"`
-	// rawFormat keeps a format name this package does not know, so that a
-	// future version providing it can still be judged.
-	rawFormat string
 	// Requires lists capabilities needed to use this artifact.
 	Requires []string `json:"requires,omitempty"`
-	// Kind is required in a manifest.
-	Kind ArtifactKind `json:"kind"`
+	// Kind is inferred from Format when zero. An explicit file or archive
+	// kind must match Format. Images require KindImage and omit Format.
+	// JSON includes Kind only for images.
+	Kind ArtifactKind `json:"kind,omitempty"`
 	// Size is the exact size of the file in bytes.
 	Size int64 `json:"size"`
 	// Format is how the file is packed.
@@ -174,10 +173,16 @@ type Artifact struct {
 // rules while sharing the artifact fields.
 type artifactJSON Artifact
 
-// MarshalJSON encodes an artifact with its variant in the architecture
-// selector, so readers compare the full selector.
+// MarshalJSON combines the architecture and variant and omits inferred kinds.
 func (a Artifact) MarshalJSON() ([]byte, error) {
+	kind, err := a.resolveKind()
+	if err != nil {
+		return nil, err
+	}
 	wire := artifactJSON(a)
+	if kind != KindImage {
+		wire.Kind = 0
+	}
 	if a.Variant != "" {
 		wire.Arch += "/" + a.Variant
 	}
@@ -187,20 +192,58 @@ func (a Artifact) MarshalJSON() ([]byte, error) {
 // UnmarshalJSON decodes an artifact and rejects unknown fields, as
 // [DecodeManifest] does for the rest of the manifest.
 func (a *Artifact) UnmarshalJSON(data []byte) error {
-	var wire artifactJSON
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&wire); err != nil {
-		return err
+	decoded, err := decodeArtifact(data, true)
+	if err == nil {
+		*a = decoded
 	}
-	*a = wire.artifact()
-	return nil
+	return err
 }
 
-func (w artifactJSON) artifact() Artifact {
-	a := Artifact(w)
-	a.Arch, a.Variant, _ = strings.Cut(w.Arch, "/")
-	return a
+func decodeArtifact(data []byte, strict bool) (Artifact, error) {
+	var wire struct {
+		Kind json.RawMessage `json:"kind"`
+		artifactJSON
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if strict {
+		dec.DisallowUnknownFields()
+	}
+	if err := dec.Decode(&wire); err != nil {
+		return Artifact{}, err
+	}
+	a := Artifact(wire.artifactJSON)
+	if wire.Kind != nil {
+		if err := json.Unmarshal(wire.Kind, &a.Kind); err != nil {
+			return Artifact{}, err
+		}
+		if a.Kind == 0 {
+			return Artifact{}, fmt.Errorf("%w: artifact %s has invalid kind", ErrMalformedManifest, a.Name)
+		}
+	}
+	kind, err := a.resolveKind()
+	if err != nil {
+		return Artifact{}, err
+	}
+	a.Kind = kind
+	a.Arch, a.Variant, _ = strings.Cut(a.Arch, "/")
+	return a, nil
+}
+
+func (a Artifact) resolveKind() (ArtifactKind, error) {
+	if a.Kind == KindImage && a.Format == FormatUnknown {
+		return KindImage, nil
+	}
+	if !a.Format.valid() {
+		return 0, fmt.Errorf("%w: artifact %s needs a valid format or explicit image kind", ErrMalformedManifest, a.Name)
+	}
+	kind := KindFile
+	if a.Format.archive() {
+		kind = KindArchive
+	}
+	if a.Kind != 0 && a.Kind != kind {
+		return 0, fmt.Errorf("%w: artifact %s kind %d conflicts with format %s", ErrMalformedManifest, a.Name, a.Kind, a.Format)
+	}
+	return kind, nil
 }
 
 // Digest returns the strongest digest the artifact pins, as "sha512:<hex>" or
@@ -221,11 +264,7 @@ func (a Artifact) needs() []string {
 	if a.Kind == KindImage {
 		return a.Requires
 	}
-	format := a.rawFormat
-	if format == "" {
-		format = a.Format.String()
-	}
-	out := append(slices.Clone(a.Requires), "format:"+format)
+	out := append(slices.Clone(a.Requires), "format:"+a.Format.String())
 	if a.SHA256 != "" {
 		out = append(out, "digest:sha256")
 	}
@@ -277,9 +316,6 @@ func (a Artifact) compare(size int64, d Digests) error {
 
 // validate checks an artifact as a manifest must list it.
 func (a Artifact) validate() error {
-	if a.Kind < KindArchive || a.Kind > KindFile {
-		return fmt.Errorf("%w: artifact %s without valid kind", ErrMalformedManifest, a.Name)
-	}
 	if a.Size <= 0 {
 		return fmt.Errorf("%w: artifact %s without size", ErrMalformedManifest, a.Name)
 	}
@@ -288,10 +324,14 @@ func (a Artifact) validate() error {
 
 // validatePins checks everything but the size.
 func (a Artifact) validatePins() error {
+	kind, err := a.resolveKind()
+	if err != nil {
+		return err
+	}
 	switch {
-	case a.Kind == KindImage:
+	case kind == KindImage:
 		if a.Name == "" || a.Image == "" || strings.ContainsAny(a.Image, "@ \t\r\n?#") || strings.Contains(a.Image, "//") ||
-			a.URL != "" || a.Format != FormatUnknown || a.rawFormat != "" ||
+			a.URL != "" ||
 			strings.Contains(a.Image[strings.LastIndex(a.Image, "/")+1:], ":") ||
 			!isHex(a.SHA256, sha256.Size) || a.SHA512 != "" || a.Action != nil {
 			return fmt.Errorf("%w: invalid image artifact %s", ErrMalformedManifest, a.Name)
@@ -304,8 +344,6 @@ func (a Artifact) validatePins() error {
 		return fmt.Errorf("%w: artifact %s: bad sha256", ErrMalformedManifest, a.Name)
 	case a.SHA512 != "" && !isHex(a.SHA512, sha512.Size):
 		return fmt.Errorf("%w: artifact %s: bad sha512", ErrMalformedManifest, a.Name)
-	case !a.Format.valid() && a.rawFormat == "":
-		return fmt.Errorf("%w: artifact %s: unknown format", ErrMalformedManifest, a.Name)
 	}
 	return nil
 }
@@ -376,9 +414,8 @@ type Opened struct {
 // the payload is looked at before the signatures pass.
 //
 // Decoding is lenient, so that new manifests reach old clients: unknown fields
-// are ignored (the signature covers the exact bytes), and a damaged entry
-// affects itself only. An artifact or release that cannot be read does not
-// exist, and a rule that cannot be read counts as unknown. Duplicate keys and
+// are ignored (the signature covers the exact bytes). An unreadable release or
+// artifact invalidates the manifest. An unreadable rule counts as unknown. Duplicate keys and
 // missing mandatory fields stay fatal, because they are ambiguous.
 func OpenManifest(data []byte, t Trust, now time.Time) (*Opened, error) {
 	var env envelope
@@ -443,44 +480,36 @@ func decodeLenient(payload []byte) (*Manifest, error) {
 		m.Baseline = decodeRules(*w.Baseline)
 	}
 	m.Rules = decodeRules(w.Rules)
-	for _, raw := range w.Releases {
-		if r, ok := decodeRelease(raw); ok {
-			m.Releases = append(m.Releases, r)
+	for i, raw := range w.Releases {
+		r, err := decodeRelease(raw)
+		if err != nil {
+			return nil, fmt.Errorf("%w: release %d: %w", ErrMalformedManifest, i, err)
 		}
+		m.Releases = append(m.Releases, r)
 	}
 	return m, nil
 }
 
-func decodeRelease(raw json.RawMessage) (Release, bool) {
+func decodeRelease(raw json.RawMessage) (Release, error) {
 	var w struct {
 		Release
 		Artifacts []json.RawMessage `json:"artifacts"`
 	}
-	if json.Unmarshal(raw, &w) != nil {
-		return Release{}, false
-	}
-	if _, err := ParseVersion(w.Version); err != nil {
-		return Release{}, false
+	if err := json.Unmarshal(raw, &w); err != nil {
+		return Release{}, err
 	}
 	r := w.Release
-	r.Artifacts = nil
-	for _, ra := range w.Artifacts {
-		var a struct {
-			Format string `json:"format"`
-			artifactJSON
+	for i, raw := range w.Artifacts {
+		a, err := decodeArtifact(raw, false)
+		if err != nil {
+			return Release{}, fmt.Errorf("artifact %d: %w", i, err)
 		}
-		if json.Unmarshal(ra, &a) != nil {
-			continue
+		if err := a.validate(); err != nil {
+			return Release{}, fmt.Errorf("artifact %d: %w", i, err)
 		}
-		art := a.artifact()
-		if art.Format.UnmarshalText([]byte(a.Format)) != nil {
-			art.Format, art.rawFormat = FormatUnknown, a.Format
-		}
-		if art.validate() == nil {
-			r.Artifacts = append(r.Artifacts, art)
-		}
+		r.Artifacts = append(r.Artifacts, a)
 	}
-	return r, true
+	return r, nil
 }
 
 // decodeRules reads rules; one that cannot be read keeps what can be read of
@@ -510,7 +539,8 @@ func decodeRules(raws []json.RawMessage) []Rule {
 // DecodeManifest decodes the JSON form of a [Manifest] strictly, for
 // publishers: unknown fields, duplicate keys (compared case-insensitively, as
 // decoding matches them) and trailing data are rejected, so a misspelt field
-// cannot silently loosen or tighten a rule. It does not validate the manifest.
+// cannot silently loosen or tighten a rule. It checks artifact kinds and formats
+// while decoding. Use [SignManifest] for full validation.
 // Clients are lenient instead; see [OpenManifest].
 func DecodeManifest(payload []byte) (*Manifest, error) {
 	if err := checkDuplicateKeys(payload); err != nil {

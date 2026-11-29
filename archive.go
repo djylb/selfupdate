@@ -18,7 +18,7 @@ import (
 type Format int
 
 // The supported formats. The zero value is invalid, so a manifest must
-// name the format of every artifact.
+// name the format of every file or archive artifact.
 const (
 	FormatUnknown Format = iota
 	// FormatRaw is a file stored as is.

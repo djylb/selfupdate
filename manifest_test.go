@@ -110,7 +110,7 @@ func TestSignManifestValidates(t *testing.T) {
 		func(m *Manifest) { m.Releases[0].Version = "latest" },
 		func(m *Manifest) { m.Releases[0].Artifacts[0].SHA256, m.Releases[0].Artifacts[0].SHA512 = "", "" },
 		func(m *Manifest) { m.Releases[0].Artifacts[0].Size = 0 },
-		func(m *Manifest) { m.Releases[0].Artifacts[0].Kind = 0 },
+		func(m *Manifest) { m.Releases[0].Artifacts[0].Kind = KindArchive },
 		func(m *Manifest) { m.Releases[0].Artifacts[0].Format = FormatUnknown },
 		func(m *Manifest) { m.Releases[0].Artifacts[0].SHA256 = strings.Repeat("A", 64) },
 	}
@@ -275,5 +275,70 @@ func TestManifestValidation(t *testing.T) {
 		if _, err := OpenManifest(signed, trust, testNow); !errors.Is(err, ErrBadTrust) {
 			t.Errorf("%s: %v", name, err)
 		}
+	}
+}
+
+func TestManifestArtifactKinds(t *testing.T) {
+	key := newTestKey(t)
+	for _, tc := range []struct {
+		format Format
+		kind   ArtifactKind
+	}{
+		{FormatRaw, KindFile},
+		{FormatGzip, KindFile},
+		{FormatTar, KindArchive},
+		{FormatTarGzip, KindArchive},
+		{FormatZip, KindArchive},
+	} {
+		t.Run(tc.format.String(), func(t *testing.T) {
+			m := sampleManifest()
+			a := &m.Releases[0].Artifacts[0]
+			a.Format = tc.format
+			data := mustSign(t, m, key)
+			a.Kind = tc.kind
+			if explicit := mustSign(t, m, key); !bytes.Equal(explicit, data) {
+				t.Fatal("explicit matching kind changed signed JSON")
+			}
+			var env envelope
+			must(t, json.Unmarshal(data, &env))
+			if bytes.Contains(env.Payload, []byte(`"kind"`)) {
+				t.Fatalf("signed payload contains inferred kind: %s", env.Payload)
+			}
+			opened, err := OpenManifest(data, key.trust(), testNow)
+			must(t, err)
+			if got := opened.Manifest.Releases[0].Artifacts[0].Kind; got != tc.kind {
+				t.Fatalf("kind = %d, want %d", got, tc.kind)
+			}
+		})
+	}
+}
+
+func TestOpenManifestRejectsInvalidArtifacts(t *testing.T) {
+	key := newTestKey(t)
+	m := sampleManifest()
+	a := &m.Releases[0].Artifacts[0]
+	a.Kind, a.Image, a.Format, a.URL, a.SHA512 = KindImage, "images/app", FormatUnknown, "", ""
+	var image envelope
+	must(t, json.Unmarshal(mustSign(t, m, key), &image))
+	if !bytes.Contains(image.Payload, []byte(`"kind":2`)) {
+		t.Fatalf("signed image has no explicit kind: %s", image.Payload)
+	}
+	file, err := json.Marshal(sampleManifest())
+	must(t, err)
+	for name, payload := range map[string]string{
+		"image without kind": strings.Replace(string(image.Payload), `,"kind":2`, "", 1),
+		"image with format":  strings.Replace(string(image.Payload), `"kind":2`, `"kind":2,"format":"raw"`, 1),
+		"conflicting kind":   strings.Replace(string(file), `"format":"raw"`, `"kind":1,"format":"raw"`, 1),
+		"unknown kind":       strings.Replace(string(file), `"format":"raw"`, `"kind":9,"format":"raw"`, 1),
+		"unknown format":     strings.Replace(string(file), `"format":"raw"`, `"format":"other"`, 1),
+		"invalid size":       strings.Replace(string(file), `"size":6`, `"size":"six"`, 1),
+		"missing size":       strings.Replace(string(file), `"size":6,`, "", 1),
+		"invalid version":    strings.Replace(string(file), `"version":"1.2.0"`, `"version":"latest"`, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := OpenManifest(signRaw(t, key, payload), key.trust(), testNow); !errors.Is(err, ErrMalformedManifest) {
+				t.Fatalf("OpenManifest error = %v", err)
+			}
+		})
 	}
 }

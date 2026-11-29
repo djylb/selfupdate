@@ -152,7 +152,11 @@ func (m *Manifest) simPlatforms() []simPlatform {
 	var out []simPlatform
 	for i := range m.Releases {
 		for _, a := range m.Releases[i].Artifacts {
-			p := simPlatform{cmpOr(a.OS, "other"), cmpOr(a.Arch, "other"), a.Name, a.Variant, a.Kind}
+			kind, err := a.resolveKind()
+			if err != nil {
+				continue
+			}
+			p := simPlatform{cmpOr(a.OS, "other"), cmpOr(a.Arch, "other"), a.Name, a.Variant, kind}
 			if !slices.Contains(out, p) {
 				out = append(out, p)
 			}
@@ -495,7 +499,7 @@ func (m *Manifest) lintReleases(add lintAdd) {
 		for j := range r.Artifacts {
 			a := &r.Artifacts[j]
 			for _, o := range r.Artifacts[:j] {
-				if o.Name == a.Name && o.Kind == a.Kind && o.Variant == a.Variant && overlaps(o.OS, a.OS) && overlaps(o.Arch, a.Arch) && len(o.Requires) == 0 && o.Format == a.Format {
+				if o.Name == a.Name && o.Variant == a.Variant && overlaps(o.OS, a.OS) && overlaps(o.Arch, a.Arch) && len(o.Requires) == 0 && o.Format == a.Format {
 					add(LintWarn, "shadowed", "release %s: artifact %s is never chosen", r.Version, a.URL)
 				}
 			}

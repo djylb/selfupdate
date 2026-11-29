@@ -677,9 +677,10 @@ func (e *engine) edge(u, t *node) (edgeState, []Reason, []string) {
 }
 
 func (a Artifact) matches(name string, p Platform) bool {
-	return a.Name == name && (a.OS == "" || a.OS == p.OS) &&
+	kind, err := a.resolveKind()
+	return err == nil && a.Name == name && (a.OS == "" || a.OS == p.OS) &&
 		(a.Arch == "" || a.Arch == p.Arch) && a.Variant == p.Variant &&
-		(a.Kind == p.Kind || (p.Kind == 0 && a.Kind != KindImage))
+		(kind == p.Kind || (p.Kind == 0 && kind != KindImage))
 }
 
 // selectArtifact returns the first artifact of r for the platform that caps
