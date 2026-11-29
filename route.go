@@ -676,7 +676,7 @@ func (e *engine) edge(u, t *node) (edgeState, []Reason, []string) {
 	return state, held, forced
 }
 
-func (a *Artifact) matches(name string, p Platform) bool {
+func (a Artifact) matches(name string, p Platform) bool {
 	return a.Name == name && (a.OS == "" || a.OS == p.OS) &&
 		(a.Arch == "" || a.Arch == p.Arch) && a.Variant == p.Variant &&
 		(a.Kind == p.Kind || (p.Kind == 0 && a.Kind != KindImage))

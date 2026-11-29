@@ -363,7 +363,7 @@ func signRaw(t *testing.T, k testKey, payload string) []byte {
 func TestForwardCompatibility(t *testing.T) {
 	k := newTestKey(t)
 	good := `{"name":"app","url":"a","size":1,"kind":3,"format":"raw","sha256":"` + zero64 + `"}`
-	const head = `{"format":2,"serial":1,"product":"app","published":"2030-01-01T00:00:00Z","expires":"2031-01-01T00:00:00Z","baseline":[],"future":{"x":1},`
+	const head = `{"format":1,"serial":1,"product":"app","published":"2030-01-01T00:00:00Z","expires":"2031-01-01T00:00:00Z","baseline":[],"future":{"x":1},`
 	open := func(body string) *Manifest {
 		t.Helper()
 		o, err := OpenManifest(signRaw(t, k, head+body+"}"), k.trust(), testNow)
@@ -373,6 +373,7 @@ func TestForwardCompatibility(t *testing.T) {
 	m := open(`"releases":[{"version":"2.0.0","new":1,"artifacts":[
 		{"name":"app","url":"z","size":1,"kind":3,"format":"tar.zst","sha256":"` + zero64 + `"},
 		{"name":"app","url":"r","size":1,"kind":3,"format":"raw","sha256":"` + zero64 + `","requires":["selfupdate:new"]},
+		{"name":"app","url":"missing-kind","size":1,"format":"raw","sha256":"` + zero64 + `"},
 		{"name":"app","size":"not a number"},
 		` + good + `]},{"version":"latest","artifacts":[]},{"version":3,"artifacts":[]}]`)
 	if len(m.Releases) != 1 || len(m.Releases[0].Artifacts) != 3 {

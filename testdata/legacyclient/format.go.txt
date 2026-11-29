@@ -1,0 +1,72 @@
+package selfupdate
+
+import "fmt"
+
+// Format is how an artifact is packed.
+type Format int
+
+// The supported formats. The zero value is invalid, so a manifest must
+// name the format of every artifact.
+const (
+	FormatUnknown Format = iota
+	// FormatRaw is a file stored as is.
+	FormatRaw
+	// FormatGzip is a single gzip-compressed file. A file of several gzip
+	// members, as concatenation produces, holds their contents in order.
+	FormatGzip
+	// FormatTar is an uncompressed tar archive.
+	FormatTar
+	// FormatTarGzip is a gzip-compressed tar archive.
+	FormatTarGzip
+	// FormatZip is a zip archive.
+	FormatZip
+)
+
+var formatNames = [...]string{
+	FormatUnknown: "",
+	FormatRaw:     "raw",
+	FormatGzip:    "gz",
+	FormatTar:     "tar",
+	FormatTarGzip: "tar.gz",
+	FormatZip:     "zip",
+}
+
+func (f Format) valid() bool { return f > FormatUnknown && int(f) < len(formatNames) }
+
+// archive reports whether the format holds named entries.
+func (f Format) archive() bool { return f == FormatTar || f == FormatTarGzip || f == FormatZip }
+
+// String returns the name used in manifests: "raw", "gz", "tar", "tar.gz"
+// or "zip".
+func (f Format) String() string {
+	if f.valid() {
+		return formatNames[f]
+	}
+	return fmt.Sprintf("Format(%d)", int(f))
+}
+
+// MarshalText implements [encoding.TextMarshaler].
+func (f Format) MarshalText() ([]byte, error) {
+	if !f.valid() {
+		return nil, fmt.Errorf("selfupdate: invalid format %d", int(f))
+	}
+	return []byte(formatNames[f]), nil
+}
+
+// UnmarshalText implements [encoding.TextUnmarshaler]. "tgz" is accepted
+// for "tar.gz".
+//
+//goland:noinspection GoMixedReceiverTypes
+func (f *Format) UnmarshalText(b []byte) error {
+	s := string(b)
+	if s == "tgz" {
+		s = "tar.gz"
+	}
+	for i, n := range formatNames {
+		if n != "" && n == s {
+			*f = Format(i)
+			return nil
+		}
+	}
+	return fmt.Errorf("selfupdate: unknown format %q", s)
+}

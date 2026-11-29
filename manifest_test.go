@@ -104,11 +104,13 @@ func tamper(t *testing.T, signed []byte) []byte {
 func TestSignManifestValidates(t *testing.T) {
 	k := newTestKey(t)
 	bad := []func(*Manifest){
+		func(m *Manifest) { m.Format = 2 },
 		func(m *Manifest) { m.Expires = time.Time{} },
 		func(m *Manifest) { m.Product = "" },
 		func(m *Manifest) { m.Releases[0].Version = "latest" },
 		func(m *Manifest) { m.Releases[0].Artifacts[0].SHA256, m.Releases[0].Artifacts[0].SHA512 = "", "" },
 		func(m *Manifest) { m.Releases[0].Artifacts[0].Size = 0 },
+		func(m *Manifest) { m.Releases[0].Artifacts[0].Kind = 0 },
 		func(m *Manifest) { m.Releases[0].Artifacts[0].Format = FormatUnknown },
 		func(m *Manifest) { m.Releases[0].Artifacts[0].SHA256 = strings.Repeat("A", 64) },
 	}
@@ -121,6 +123,26 @@ func TestSignManifestValidates(t *testing.T) {
 	}
 	if _, err := SignManifest(sampleManifest()); !errors.Is(err, ErrInvalidKey) {
 		t.Errorf("no keys: %v", err)
+	}
+}
+
+func TestVariantManifestJSON(t *testing.T) {
+	m := sampleManifest()
+	a := &m.Releases[0].Artifacts[0]
+	a.Arch, a.Variant = "arm", "v7"
+	payload, err := json.Marshal(m)
+	must(t, err)
+	if !bytes.Contains(payload, []byte(`"arch":"arm/v7"`)) || bytes.Contains(payload, []byte(`"variant"`)) {
+		t.Fatalf("variant encoding: %s", payload)
+	}
+	decoded, err := DecodeManifest(payload)
+	must(t, err)
+	if got := decoded.Releases[0].Artifacts[0]; got.Arch != a.Arch || got.Variant != a.Variant {
+		t.Fatalf("decoded platform = %q/%q", got.Arch, got.Variant)
+	}
+	bad := bytes.Replace(payload, []byte(`"arch":"arm/v7"`), []byte(`"arch":"arm","variant":"v7"`), 1)
+	if _, err := DecodeManifest(bad); !errors.Is(err, ErrMalformedManifest) {
+		t.Fatalf("obsolete variant field: %v", err)
 	}
 }
 

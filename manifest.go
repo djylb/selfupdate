@@ -24,10 +24,8 @@ var (
 	ErrDigestMismatch      = errors.New("selfupdate: digest mismatch")
 )
 
-// ManifestFormat is the only manifest format this package reads. An
-// incompatible format gets a new number and a new file name, and shares the
-// serial counter.
-const ManifestFormat = 2
+// ManifestFormat is the format used by [SignManifest] and [OpenManifest].
+const ManifestFormat = 1
 
 // maxSerial keeps serials exact in tools that store numbers as doubles.
 const maxSerial = 1<<53 - 1
@@ -112,8 +110,8 @@ type Action struct {
 }
 
 // clone copies what a caller could change through a [Candidate].
-func (a *Artifact) clone() Artifact {
-	c := *a
+func (a Artifact) clone() Artifact {
+	c := a
 	c.Requires = slices.Clone(a.Requires)
 	if a.Action != nil {
 		act := *a.Action
@@ -142,12 +140,13 @@ type Artifact struct {
 	// Name is the logical name the client asks for, such as the program
 	// name or the name of a data file.
 	Name string `json:"name"`
-	// OS and Arch use GOOS and GOARCH values. Empty matches every platform,
-	// which suits data files.
+	// OS and Arch use GOOS and GOARCH values. Empty matches every OS or
+	// architecture, respectively. JSON appends a nonempty variant to Arch
+	// with a slash, as in "arm/v7".
 	OS   string `json:"os,omitempty"`
 	Arch string `json:"arch,omitempty"`
 	// Variant is the exact architecture variant, such as "v7".
-	Variant string `json:"variant,omitempty"`
+	Variant string `json:"-"`
 	// Image is the repository name for KindImage.
 	Image string `json:"image,omitempty"`
 	// URL locates the file; the [Source] interprets it. [HTTPSource] resolves
@@ -171,9 +170,42 @@ type Artifact struct {
 	Format Format `json:"format,omitempty"`
 }
 
+// artifactJSON lets the strict and lenient decoders apply their own JSON
+// rules while sharing the artifact fields.
+type artifactJSON Artifact
+
+// MarshalJSON encodes an artifact with its variant in the architecture
+// selector, so readers compare the full selector.
+func (a Artifact) MarshalJSON() ([]byte, error) {
+	wire := artifactJSON(a)
+	if a.Variant != "" {
+		wire.Arch += "/" + a.Variant
+	}
+	return json.Marshal(wire)
+}
+
+// UnmarshalJSON decodes an artifact and rejects unknown fields, as
+// [DecodeManifest] does for the rest of the manifest.
+func (a *Artifact) UnmarshalJSON(data []byte) error {
+	var wire artifactJSON
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&wire); err != nil {
+		return err
+	}
+	*a = wire.artifact()
+	return nil
+}
+
+func (w artifactJSON) artifact() Artifact {
+	a := Artifact(w)
+	a.Arch, a.Variant, _ = strings.Cut(w.Arch, "/")
+	return a
+}
+
 // Digest returns the strongest digest the artifact pins, as "sha512:<hex>" or
 // "sha256:<hex>". It identifies the content in failure records.
-func (a *Artifact) Digest() string {
+func (a Artifact) Digest() string {
 	if a.SHA512 != "" {
 		return "sha512:" + a.SHA512
 	}
@@ -185,7 +217,7 @@ func (a *Artifact) Digest() string {
 
 // needs returns the capabilities using the artifact takes, its explicit ones
 // and those implied by its format, digests and action.
-func (a *Artifact) needs() []string {
+func (a Artifact) needs() []string {
 	if a.Kind == KindImage {
 		return a.Requires
 	}
@@ -221,7 +253,7 @@ func DigestsOf(data []byte) Digests {
 // Check reports whether size and d match the artifact. It also rejects an
 // artifact that pins no digest or no size, so a manifest cannot leave the
 // content open. Only the digests the artifact lists are compared.
-func (a *Artifact) Check(size int64, d Digests) error {
+func (a Artifact) Check(size int64, d Digests) error {
 	if err := a.validate(); err != nil {
 		return err
 	}
@@ -230,7 +262,7 @@ func (a *Artifact) Check(size int64, d Digests) error {
 
 // compare checks size, unless the artifact's size is unknown, and the
 // digests the artifact lists.
-func (a *Artifact) compare(size int64, d Digests) error {
+func (a Artifact) compare(size int64, d Digests) error {
 	if a.Size != UnknownSize && size != a.Size {
 		return fmt.Errorf("%w: size %d, want %d", ErrDigestMismatch, size, a.Size)
 	}
@@ -244,7 +276,7 @@ func (a *Artifact) compare(size int64, d Digests) error {
 }
 
 // validate checks an artifact as a manifest must list it.
-func (a *Artifact) validate() error {
+func (a Artifact) validate() error {
 	if a.Kind < KindArchive || a.Kind > KindFile {
 		return fmt.Errorf("%w: artifact %s without valid kind", ErrMalformedManifest, a.Name)
 	}
@@ -255,7 +287,7 @@ func (a *Artifact) validate() error {
 }
 
 // validatePins checks everything but the size.
-func (a *Artifact) validatePins() error {
+func (a Artifact) validatePins() error {
 	switch {
 	case a.Kind == KindImage:
 		if a.Name == "" || a.Image == "" || strings.ContainsAny(a.Image, "@ \t\r\n?#") || strings.Contains(a.Image, "//") ||
@@ -435,12 +467,12 @@ func decodeRelease(raw json.RawMessage) (Release, bool) {
 	for _, ra := range w.Artifacts {
 		var a struct {
 			Format string `json:"format"`
-			Artifact
+			artifactJSON
 		}
 		if json.Unmarshal(ra, &a) != nil {
 			continue
 		}
-		art := a.Artifact
+		art := a.artifact()
 		if art.Format.UnmarshalText([]byte(a.Format)) != nil {
 			art.Format, art.rawFormat = FormatUnknown, a.Format
 		}

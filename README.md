@@ -111,7 +111,7 @@ JSON form of `Manifest`, and `sign` refuses unknown fields and lint errors:
 
 ```jsonc
 {
-  "format": 2,
+  "format": 1,
   "product": "app",
   "baseline": [],
   "releases": [
@@ -141,6 +141,9 @@ installation, or `Upgrade` with the current version and policy in a `Query`.
 Set `Platform.Variant` for variant-specific artifacts, and select an image
 with `KindImage`. Use the returned digest reference with your registry
 client, or call `Resolution.Download` for file and archive artifacts.
+In manifest JSON, write variant-specific architectures as `"arch": "arm/v7"`.
+List a separate `"arch": "arm"` artifact when publishing for clients that
+request the base architecture.
 
 Upload every referenced artifact before publishing the signed index. Call
 `VerifyPublished` with a source that can open the uploaded artifacts, then

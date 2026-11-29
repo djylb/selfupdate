@@ -1,0 +1,39 @@
+package selfupdate
+
+import (
+	"crypto/ed25519"
+	"os"
+	"testing"
+	"time"
+)
+
+func TestReadManifest(t *testing.T) {
+	data, err := os.ReadFile("manifest.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	public, err := os.ReadFile("public.key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
+	opened, err := OpenManifest(data, Trust{Keys: []TrustedKey{{Public: ed25519.PublicKey(public)}}}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(opened.KeyIDs) != 1 {
+		t.Fatalf("verified keys = %v", opened.KeyIDs)
+	}
+	route, err := Resolve(opened.Manifest, Query{Current: "1.0.0", Name: "app", OS: "linux", Arch: "arm"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if route.Next == nil || route.Next.Version != "2.0.0" || route.Artifact == nil || route.Artifact.URL != "app.bin" {
+		t.Fatalf("unexpected upgrade: %+v, artifact: %+v", route, route.Artifact)
+	}
+	content := []byte("release data")
+	if err := route.Artifact.Check(int64(len(content)), DigestsOf(content)); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("verified signature and selected and checked %s", route.Artifact.URL)
+}
