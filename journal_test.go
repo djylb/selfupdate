@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strings"
 	"testing"
 )
 
@@ -29,11 +28,7 @@ func listDir(t testing.TB, dir string) []string {
 	}
 	names := make([]string, 0, len(entries))
 	for _, e := range entries {
-		name := e.Name()
-		if strings.HasSuffix(name, ".lock") {
-			continue // Lock persistence is checked by TestFileLock.
-		}
-		names = append(names, name)
+		names = append(names, e.Name())
 	}
 	return names
 }

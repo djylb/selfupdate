@@ -133,8 +133,8 @@ type ReplaceOptions struct {
 // paths exist, so it can be repeated after any interruption. While a
 // journal exists no other update can start.
 //
-// Operations on one journal are serialized by a file lock. The lock files
-// remain in place after release. A method's context bounds the wait for
+// Operations on one journal are serialized by a file lock. Lock files exist
+// only while held; Startup removes those a crashed process left behind. A method's context bounds the wait for
 // the lock; a swap that has started is never abandoned halfway.
 type Journal struct {
 	// Clock supplies retry deadlines and timers. Nil uses the system clock.
@@ -836,8 +836,22 @@ func (j Journal) Startup(ctx context.Context, maxBoots int) (Outcome, error) {
 	return j.recover(ctx, max(maxBoots, 1))
 }
 
+// sweepLocks removes lock files a crashed process left behind. Taking and
+// releasing a free lock deletes its file; a held lock is left to its owner.
+func (j Journal) sweepLocks(ctx context.Context) {
+	for _, name := range []string{j.opLock(), j.stageLock()} {
+		if _, err := j.filesystem().Stat(name); err != nil {
+			continue
+		}
+		if l, err := j.tryLock(ctx, name); err == nil {
+			closeQuietly(l)
+		}
+	}
+}
+
 func (j Journal) recover(ctx context.Context, maxBoots int) (Outcome, error) {
 	if !j.exists() {
+		j.sweepLocks(ctx)
 		return Outcome{Status: StatusIdle}, nil
 	}
 	var out Outcome
@@ -898,6 +912,7 @@ func (j Journal) recover(ctx context.Context, maxBoots int) (Outcome, error) {
 		}
 		return Outcome{Status: StatusIdle}, err
 	}
+	j.sweepLocks(ctx)
 	return out, nil
 }
 

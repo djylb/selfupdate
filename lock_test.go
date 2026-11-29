@@ -78,8 +78,8 @@ func TestFileLock(t *testing.T) {
 		t.Fatalf("lock wait: %v", err)
 	}
 	closeQuietly(l)
-	if _, err := os.Stat(p); err != nil {
-		t.Fatalf("persistent lock file: %v", err)
+	if _, err := os.Stat(p); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("lock file after release: %v", err)
 	}
 	// Many goroutines take turns; none sees another inside.
 	var wg sync.WaitGroup

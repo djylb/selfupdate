@@ -283,7 +283,7 @@ case selfupdate.StatusRolledBack:
 back. Only real starts should count: runs that do not exercise the program,
 such as `--version` or `--help`, should call `Recover` instead, which
 finishes interrupted work but leaves a pending update's count alone. With
-no journal, both are read-only. Keep the journal lock files in place.
+no journal, both only remove lock files a crashed process left behind.
 Committing after the process has run for a
 while, or after it has served its first request, is common. The context
 bounds only the wait for another process's journal operation.
