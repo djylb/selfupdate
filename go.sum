@@ -1,4 +1,4 @@
-github.com/djylb/lifecycle v0.0.0-20261205003936-23b283d63148 h1:t/d3rGMO8BRnRDjZJZyDOgzCRvbu+Th3ghDiGsqNAyc=
-github.com/djylb/lifecycle v0.0.0-20261205003936-23b283d63148/go.mod h1:nQMGQ9zWU4IpWYQTQNsIwRpua0IkMiYBlxOjjwI3ITI=
+github.com/djylb/lifecycle v0.0.0-20261205061916-fa30d6065cf3 h1:QT+UwrylRojyabI8QDAMmOmnJyOfVRJ0PzwLHeWgSZM=
+github.com/djylb/lifecycle v0.0.0-20261205061916-fa30d6065cf3/go.mod h1:nQMGQ9zWU4IpWYQTQNsIwRpua0IkMiYBlxOjjwI3ITI=
 github.com/djylb/timeshim v0.0.0-20261129010139-fb420a78a208 h1:VRHupVE4bEfCcKuNoNI+Y0jz44jQ9e3R4DSuXSNUCsE=
 github.com/djylb/timeshim v0.0.0-20261129010139-fb420a78a208/go.mod h1:btb4BaMuOhpcFZzNgd0ZiXt621fpdKjgi6uClfmtZek=
