@@ -41,7 +41,7 @@ func TestSuccessfulReinstallIsNoFailure(t *testing.T) {
 	u.Grants = []string{GrantReinstall}
 	p, err := u.Check(bg)
 	must(t, err)
-	must(t, u.Apply(bg, p.Candidate))
+	must(t, u.Apply(bg, p.Candidate, Operation{}))
 	must(t, u.Journal.Commit(bg))
 	_, err = u.Check(bg)
 	must(t, err)
@@ -57,7 +57,7 @@ func TestRollbackSurvivesCheckBeforeRestart(t *testing.T) {
 	old := memUpdater(t, dir, m, "1.0.0")
 	p, err := old.Check(bg)
 	must(t, err)
-	must(t, old.Apply(bg, p.Candidate))
+	must(t, old.Apply(bg, p.Candidate, Operation{}))
 	running := sibling(t, dir, m, "2.0.0", old)
 	must(t, running.Journal.Rollback(bg))
 	_, err = running.Check(bg)
@@ -92,14 +92,14 @@ func TestSecondInstallerNeitherWaitsNorRepeats(t *testing.T) {
 	p2, err := second.Check(bg)
 	must(t, err)
 	done := make(chan error, 1)
-	go func() { done <- first.Apply(bg, p1.Candidate) }()
+	go func() { done <- first.Apply(bg, p1.Candidate, Operation{}) }()
 	<-entered
-	if err = second.Apply(bg, p2.Candidate); !errors.Is(err, ErrBusy) {
+	if err = second.Apply(bg, p2.Candidate, Operation{}); !errors.Is(err, ErrBusy) {
 		t.Errorf("during the action: %v", err)
 	}
 	close(release)
 	must(t, <-done)
-	if err = second.Apply(bg, p2.Candidate); !errors.Is(err, ErrPendingRestart) {
+	if err = second.Apply(bg, p2.Candidate, Operation{}); !errors.Is(err, ErrPendingRestart) {
 		t.Errorf("after the action: %v", err)
 	}
 	if _, err = second.Check(bg); !errors.Is(err, ErrPendingRestart) {
@@ -122,7 +122,7 @@ func TestFinishedActionWithoutTakeoverFailsAfterTimeout(t *testing.T) {
 	}}
 	p, err := u.Check(bg)
 	must(t, err)
-	must(t, u.Apply(bg, p.Candidate))
+	must(t, u.Apply(bg, p.Candidate, Operation{}))
 	now := testNow.Add(2 * u.backoff(1))
 	u.Clock = timeshim.NewFake(now)
 	_, err = u.Check(bg)
@@ -145,11 +145,11 @@ func TestActionRefusedWhileSwapPending(t *testing.T) {
 	pa, err := app.Check(bg)
 	must(t, err)
 	tool.Verify = func(ctx context.Context, _ *Candidate, _ []string, _ io.ReaderAt) error {
-		return app.Apply(ctx, pa.Candidate)
+		return app.Apply(ctx, pa.Candidate, Operation{})
 	}
 	pt, err := tool.Check(bg)
 	must(t, err)
-	if err := tool.Apply(bg, pt.Candidate); !errors.Is(err, ErrBusy) {
+	if err := tool.Apply(bg, pt.Candidate, Operation{}); !errors.Is(err, ErrBusy) {
 		t.Errorf("got %v", err)
 	}
 }
@@ -167,11 +167,11 @@ func TestSwapRefusedDuringHandoff(t *testing.T) {
 	must(t, err)
 	pt, err := tool.Check(bg)
 	must(t, err)
-	must(t, tool.Apply(bg, pt.Candidate))
-	if err := app.Apply(bg, pa.Candidate); !errors.Is(err, ErrBusy) {
+	must(t, tool.Apply(bg, pt.Candidate, Operation{}))
+	if err := app.Apply(bg, pa.Candidate, Operation{}); !errors.Is(err, ErrBusy) {
 		t.Errorf("got %v", err)
 	}
-	if err := app.Install(bg, pa.Candidate); !errors.Is(err, ErrBusy) {
+	if err := app.Install(bg, pa.Candidate, Operation{}); !errors.Is(err, ErrBusy) {
 		t.Errorf("install: %v", err)
 	}
 }
@@ -187,7 +187,7 @@ func TestSnapshotKeepsUnknownFields(t *testing.T) {
 	}}
 	p, err := u.Check(bg)
 	must(t, err)
-	must(t, u.Apply(bg, p.Candidate))
+	must(t, u.Apply(bg, p.Candidate, Operation{}))
 	var all map[string]json.RawMessage
 	must(t, json.Unmarshal(snap, &all))
 	if _, ok := all["future"]; !ok {

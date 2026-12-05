@@ -70,7 +70,7 @@ func TestUpdaterApplyCommit(t *testing.T) {
 	u := e.publish(t, manifestOf("app", e.release(t, "1.1.0", ""), e.release(t, "1.0.5", "")))
 	var progressed bool
 	u.Progress = func(int64, int64) { progressed = true }
-	plan, err := u.Update(t.Context())
+	plan, err := u.Update(t.Context(), Operation{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func TestUpdaterSiblingFilesAndInstall(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := check(t, u)
-	if err := u.Install(t.Context(), c); err != nil {
+	if err := u.Install(t.Context(), c, Operation{}); err != nil {
 		t.Fatal(err)
 	}
 	dir := filepath.Dir(e.exe)
@@ -187,10 +187,10 @@ func TestUpdaterRefusals(t *testing.T) {
 	}
 	// Only candidates from Check are applied.
 	u := e.publish(t, manifestOf("app", e.release(t, "2.0.0", "")))
-	if err := u.Apply(t.Context(), &Candidate{Version: "9.0.0"}); !errors.Is(err, ErrNotChecked) {
+	if err := u.Apply(t.Context(), &Candidate{Version: "9.0.0"}, Operation{}); !errors.Is(err, ErrNotChecked) {
 		t.Errorf("forged candidate: %v", err)
 	}
-	if err := u.Apply(t.Context(), nil); !errors.Is(err, ErrNotChecked) {
+	if err := u.Apply(t.Context(), nil, Operation{}); !errors.Is(err, ErrNotChecked) {
 		t.Errorf("nil candidate: %v", err)
 	}
 }
@@ -210,7 +210,7 @@ func TestUpdaterSameMemberTwiceAndVerify(t *testing.T) {
 	}
 	c := check(t, u)
 	u.DryRun = true
-	if err := u.Install(t.Context(), c); err != nil {
+	if err := u.Install(t.Context(), c, Operation{}); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(seen, []string{"app 2.0.0", "app 2.0.0"}) || readFile(t, e.exe) != "app 1.0.0" {
@@ -219,7 +219,7 @@ func TestUpdaterSameMemberTwiceAndVerify(t *testing.T) {
 	u.DryRun = false
 	refuse := errors.New("does not start")
 	u.Verify = func(context.Context, *Candidate, []string, io.ReaderAt) error { return refuse }
-	if err := u.Install(t.Context(), c); !errors.Is(err, refuse) {
+	if err := u.Install(t.Context(), c, Operation{}); !errors.Is(err, refuse) {
 		t.Fatalf("refused verify: %v", err)
 	}
 	if readFile(t, e.exe) != "app 1.0.0" {
@@ -229,7 +229,7 @@ func TestUpdaterSameMemberTwiceAndVerify(t *testing.T) {
 		t.Errorf("dir %v", got)
 	}
 	u.Verify = nil
-	if err := u.Install(t.Context(), c); err != nil {
+	if err := u.Install(t.Context(), c, Operation{}); err != nil {
 		t.Fatal(err)
 	}
 	if readFile(t, e.exe) != "app 2.0.0" || readFile(t, other) != "app 2.0.0" {
@@ -243,7 +243,7 @@ func TestUpdaterTamperedArtifact(t *testing.T) {
 	u := e.publish(t, manifestOf("app", r))
 	evil := tarGz(t, true, tarEntry{name: "app", body: "evil 2.0.0"}, tarEntry{name: "app.dat", body: "data 2.0.0"})
 	e.fs.put("app-2.0.0.tar.gz", evil)
-	if _, err := u.Update(t.Context()); !errors.Is(err, ErrDigestMismatch) && !errors.Is(err, ErrTooLarge) {
+	if _, err := u.Update(t.Context(), Operation{}); !errors.Is(err, ErrDigestMismatch) && !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("tampered artifact: %v", err)
 	}
 	if readFile(t, e.exe) != "app 1.0.0" {
@@ -259,7 +259,7 @@ func TestUpdaterDryRunAndResume(t *testing.T) {
 	u := e.publish(t, manifestOf("app", e.release(t, "2.0.0", "")))
 	u.DryRun = true
 	u.DownloadDir = t.TempDir()
-	if _, err := u.Update(t.Context()); err != nil {
+	if _, err := u.Update(t.Context(), Operation{}); err != nil {
 		t.Fatal(err)
 	}
 	if readFile(t, e.exe) != "app 1.0.0" || !slices.Equal(listDir(t, filepath.Dir(e.exe)), []string{"app"}) {
@@ -273,7 +273,7 @@ func TestUpdaterDryRunAndResume(t *testing.T) {
 		must(t, os.Mkdir(ro, 0o555))
 		u.Executable = filepath.Join(ro, "app")
 		u.DryRun = false
-		if _, err := u.Update(t.Context()); err == nil {
+		if _, err := u.Update(t.Context(), Operation{}); err == nil {
 			t.Error("read-only directory accepted")
 		}
 	}
@@ -300,12 +300,12 @@ func TestUpdaterSharedDownloadDir(t *testing.T) {
 	l, err := u.Journal.lock(bg, filepath.Join(u.DownloadDir, "selfupdate-"+downloadKey(c.artifact)+".download.lock"))
 	must(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-	if err := u.Apply(ctx, c); !errors.Is(err, context.DeadlineExceeded) {
+	if err := u.Apply(ctx, c, Operation{}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("shared download: %v", err)
 	}
 	cancel()
 	closeQuietly(l)
-	must(t, u.Apply(t.Context(), c))
+	must(t, u.Apply(t.Context(), c, Operation{}))
 	if readFile(t, e.exe) != "app 2.0.0" {
 		t.Fatal("not installed")
 	}
@@ -317,16 +317,16 @@ func TestUpdaterSharedDownloadDir(t *testing.T) {
 func TestUpdaterPendingRestart(t *testing.T) {
 	e := newUpdaterEnv(t)
 	u := e.publish(t, manifestOf("app", e.release(t, "2.0.0", "")))
-	if _, err := u.Update(t.Context()); err != nil {
+	if _, err := u.Update(t.Context(), Operation{}); err != nil {
 		t.Fatal(err)
 	}
 	hits := e.fs.count("app-2.0.0.tar.gz")
-	if _, err := u.Update(t.Context()); !errors.Is(err, ErrPendingRestart) {
+	if _, err := u.Update(t.Context(), Operation{}); !errors.Is(err, ErrPendingRestart) {
 		t.Fatalf("second update: %v", err)
 	}
 	// A newer release waits for the pending one, without downloading.
 	u2 := e.publish(t, manifestOf("app", e.release(t, "3.0.0", "")))
-	if _, err := u2.Update(t.Context()); !errors.Is(err, ErrBusy) {
+	if _, err := u2.Update(t.Context(), Operation{}); !errors.Is(err, ErrBusy) {
 		t.Fatalf("newer release while pending: %v", err)
 	}
 	if e.fs.count("app-2.0.0.tar.gz") != hits || e.fs.count("app-3.0.0.tar.gz") != 0 {
@@ -341,7 +341,7 @@ func TestUpdaterJournal(t *testing.T) {
 	e := newUpdaterEnv(t)
 	u := e.publish(t, manifestOf("app", e.release(t, "2.0.0", "")))
 	u.Files = []File{{Member: "app.dat", Target: "app.dat"}, {Member: "app", Target: "app"}}
-	if _, err := u.Update(t.Context()); err != nil {
+	if _, err := u.Update(t.Context(), Operation{}); err != nil {
 		t.Fatal(err)
 	}
 	if out, err := testJournal(t, e.exe).Startup(bg, 1); err != nil || out.Status != StatusPending || out.Version != "2.0.0" {
@@ -355,7 +355,7 @@ func TestUpdaterJournal(t *testing.T) {
 	r.Files = []File{{Member: "app.dat", Target: data}}
 	r.Journal = testJournal(t, data)
 	must(t, testJournal(t, e.exe).Replace(bg, []Replacement{stage(t, e.exe, "pending")}, ReplaceOptions{Pending: true}))
-	must(t, r.Install(t.Context(), check(t, r)))
+	must(t, r.Install(t.Context(), check(t, r), Operation{}))
 	if readFile(t, data) != "data 3.0.0" {
 		t.Fatal("data not installed")
 	}
@@ -397,7 +397,7 @@ func TestUpdaterSelection(t *testing.T) {
 	u.Name, u.LocalRules = "", nil
 	c := check(t, u)
 	other := *u
-	if err := other.Apply(t.Context(), c); !errors.Is(err, ErrNotChecked) {
+	if err := other.Apply(t.Context(), c, Operation{}); !errors.Is(err, ErrNotChecked) {
 		t.Errorf("candidate of another updater: %v", err)
 	}
 }
@@ -419,7 +419,7 @@ func TestUpdaterDirectoryAndDirSource(t *testing.T) {
 		Product: "app", Current: "1.0.0", Executable: e.exe,
 		Files: []File{{Member: "app", Target: "app"}, {Member: "web", Target: "web", Dir: true}},
 	}
-	if _, err := u.Update(t.Context()); err != nil {
+	if _, err := u.Update(t.Context(), Operation{}); err != nil {
 		t.Fatal(err)
 	}
 	if readFile(t, e.exe) != "app 2.0.0" || readFile(t, filepath.Join(web, "index.html")) != "new" {
@@ -451,7 +451,7 @@ func TestUpdaterCleanupBusy(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(stuck, 0o755) })
 	j := testJournal(t, e.exe)
 	must(t, j.save(&journalState{Phase: phaseCleanup, Files: []journalFile{{Target: e.exe, Trash: left}}}))
-	if _, err := u.Update(t.Context()); !errors.Is(err, ErrBusy) {
+	if _, err := u.Update(t.Context(), Operation{}); !errors.Is(err, ErrBusy) {
 		t.Fatalf("update over leftovers: %v", err)
 	}
 	if e.fs.count("app-2.0.0.tar.gz") != 0 {
@@ -459,7 +459,7 @@ func TestUpdaterCleanupBusy(t *testing.T) {
 	}
 	// Once they can be deleted, the update goes ahead.
 	must(t, os.Chmod(stuck, 0o755))
-	if _, err := u.Update(t.Context()); err != nil {
+	if _, err := u.Update(t.Context(), Operation{}); err != nil {
 		t.Fatal(err)
 	}
 }

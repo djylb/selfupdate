@@ -54,7 +54,7 @@ func Example() { //nolint:testableexamples // it needs a network and a restart, 
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-	plan, err := u.Update(ctx)
+	plan, err := u.Update(ctx, selfupdate.Operation{})
 	cancel()
 	switch {
 	case errors.Is(err, selfupdate.ErrPendingRestart):
@@ -135,7 +135,7 @@ func ExampleUpdater_Install() { //nolint:testableexamples // it writes under /va
 	if err != nil || plan.Candidate == nil {
 		return
 	}
-	if err := u.Install(ctx, plan.Candidate); err != nil {
+	if err := u.Install(ctx, plan.Candidate, selfupdate.Operation{}); err != nil {
 		log.Print(err)
 	}
 }

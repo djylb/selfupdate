@@ -240,7 +240,7 @@ func TestStaged(t *testing.T) {
 	a, b := filepath.Join(dir, "a"), filepath.Join(dir, "b")
 	must(t, os.WriteFile(a, []byte("old"), 0o644))
 	j := testJournal(t, a)
-	s, err := j.Stage(bg, a, b)
+	s, err := j.Stage(bg, ReplaceOptions{}, a, b)
 	must(t, err)
 	for _, p := range s.Paths() {
 		must(t, os.WriteFile(p, []byte("new"), 0o644))
@@ -249,35 +249,35 @@ func TestStaged(t *testing.T) {
 	if _, err = j.Recover(bg); !errors.Is(err, ErrBusy) {
 		t.Fatalf("recover while staging: %v", err)
 	}
-	if _, err = j.Stage(bg, a); !errors.Is(err, ErrBusy) {
+	if _, err = j.Stage(bg, ReplaceOptions{}, a); !errors.Is(err, ErrBusy) {
 		t.Fatalf("second stage: %v", err)
 	}
-	must(t, s.Abort(bg))
-	must(t, s.Abort(bg))
-	if err = s.Replace(bg, ReplaceOptions{}); !errors.Is(err, ErrStageEnded) {
+	must(t, s.Abort(bg, ""))
+	must(t, s.Abort(bg, ""))
+	if err = s.Replace(bg); !errors.Is(err, ErrStageEnded) {
 		t.Fatalf("replace after abort: %v", err)
 	}
 	if got := listDir(t, dir); !slices.Equal(got, []string{"a"}) {
 		t.Fatalf("after abort: %v", got)
 	}
 	// The normal path; Abort after Replace does nothing.
-	s, err = j.Stage(bg, a, b)
+	s, err = j.Stage(bg, ReplaceOptions{}, a, b)
 	must(t, err)
 	for _, p := range s.Paths() {
 		must(t, os.WriteFile(p, []byte("new"), 0o644))
 	}
-	must(t, s.Replace(bg, ReplaceOptions{}))
-	must(t, s.Abort(bg))
+	must(t, s.Replace(bg))
+	must(t, s.Abort(bg, ""))
 	if readFile(t, a) != "new" || readFile(t, b) != "new" || !slices.Equal(listDir(t, dir), []string{"a", "b"}) {
 		t.Fatalf("staged replace: %v", listDir(t, dir))
 	}
 	// A failed Replace before the swap keeps the staging for Abort.
-	s, err = j.Stage(bg, a)
+	s, err = j.Stage(bg, ReplaceOptions{}, a)
 	must(t, err)
-	if err := s.Replace(bg, ReplaceOptions{}); err == nil {
+	if err := s.Replace(bg); err == nil {
 		t.Fatal("replaced without staged file")
 	}
-	must(t, s.Abort(bg))
+	must(t, s.Abort(bg, ""))
 	if out, err := j.Peek(); err != nil || out.Status != StatusIdle {
 		t.Fatalf("peek: %+v %v", out, err)
 	}
@@ -290,12 +290,12 @@ func TestReplaceDirectory(t *testing.T) {
 	must(t, os.MkdirAll(filepath.Join(web, "old"), 0o755))
 	must(t, os.WriteFile(filepath.Join(web, "old", "index.html"), []byte("old"), 0o644))
 	j := testJournal(t, filepath.Join(dir, "app"))
-	s, err := j.Stage(bg, web)
+	s, err := j.Stage(bg, ReplaceOptions{Pending: true}, web)
 	must(t, err)
 	data := tarGz(t, true, tarEntry{name: "site/index.html", body: "new"}, tarEntry{name: "site/css/a.css", body: "c"})
 	src := writeTemp(t, t.TempDir(), "site.tar.gz", data)
 	must(t, extractDirAt(src, FormatTarGzip, "site", s.Paths()[0], ExtractOptions{}))
-	must(t, s.Replace(bg, ReplaceOptions{Pending: true}))
+	must(t, s.Replace(bg))
 	if readFile(t, filepath.Join(web, "index.html")) != "new" || readFile(t, filepath.Join(web, "css", "a.css")) != "c" {
 		t.Fatal("tree not swapped")
 	}
@@ -318,18 +318,18 @@ func TestStagedAbortContext(t *testing.T) {
 	dir := t.TempDir()
 	a := filepath.Join(dir, "a")
 	j := testJournal(t, a)
-	s, err := j.Stage(bg, a)
+	s, err := j.Stage(bg, ReplaceOptions{}, a)
 	must(t, err)
 	must(t, os.WriteFile(s.Paths()[0], []byte("new"), 0o644))
 	l, err := j.lock(bg, j.opLock())
 	must(t, err)
 	ctx, cancel := context.WithTimeout(bg, 20*time.Millisecond)
 	defer cancel()
-	if err := s.Abort(ctx); !errors.Is(err, context.DeadlineExceeded) {
+	if err := s.Abort(ctx, ""); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("abort: %v", err)
 	}
 	closeQuietly(l)
-	must(t, s.Abort(bg)) // ended already
+	must(t, s.Abort(bg, "")) // ended already
 	if out, err := j.Recover(bg); err != nil || out.Status != StatusIdle {
 		t.Fatalf("recover: %+v %v", out, err)
 	}

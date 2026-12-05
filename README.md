@@ -306,7 +306,7 @@ u := &selfupdate.Updater{
 	Product: "app",
 	Current: version,
 }
-plan, err := u.Check(ctx)       // or u.Update(ctx) to check and apply
+plan, err := u.Check(ctx)       // or u.Update(ctx, op) to check and apply
 switch {
 case errors.Is(err, selfupdate.ErrPendingRestart):
 	return nil
@@ -315,7 +315,8 @@ case err != nil:
 case plan.Candidate == nil:
 	return nil // up to date or held back: plan.Route says which, and why
 }
-if err := u.Apply(ctx, plan.Candidate); err != nil { return err }
+op := selfupdate.Operation{ID: requestID} // "" = not recorded
+if err := u.Apply(ctx, plan.Candidate, op); err != nil { return err }
 // restart into plan.Candidate.Version
 ```
 
@@ -355,6 +356,14 @@ new files are written, so a crash while writing them leaves nothing behind;
 defer `Staged.Abort`, which does nothing after a successful `Replace`.
 `Journal.Peek` reports the state without changing anything, for status
 displays.
+
+An update given an `Operation` ID can be followed across restarts:
+`Journal.Operation(id)` reports it as accepted (recorded, files being
+prepared; `Apply` records it before downloading), installing, pending
+(with the starts so far), committed, rolled back (with the cause) or failed
+(with the step that failed). The journal keeps the current update and the
+last finished one, so whoever asked for an update can learn its result
+after the program restarted, even if the reply to the request was lost.
 
 ## Release sites
 

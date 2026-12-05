@@ -111,7 +111,7 @@ func helperRun(args []string) error {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		plan, uerr := u.Update(ctx)
+		plan, uerr := u.Update(ctx, Operation{})
 		if uerr != nil {
 			return uerr
 		}
@@ -273,7 +273,7 @@ func helperCrash(args []string) error {
 	j := JournalFor(a)
 	switch op {
 	case "replace", "install":
-		s, err := j.Stage(bg, a, b)
+		s, err := j.Stage(bg, ReplaceOptions{Pending: op == "replace"}, a, b)
 		if err != nil {
 			return err
 		}
@@ -282,9 +282,9 @@ func helperCrash(args []string) error {
 				return err
 			}
 		}
-		return s.Replace(bg, ReplaceOptions{Pending: op == "replace"})
+		return s.Replace(bg)
 	case "stage-exit":
-		s, err := j.Stage(bg, a, b)
+		s, err := j.Stage(bg, ReplaceOptions{}, a, b)
 		if err != nil {
 			return err
 		}

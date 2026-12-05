@@ -79,12 +79,12 @@ func TestActionIsExclusiveAndRecordedFirst(t *testing.T) {
 		if d.Handoff == nil {
 			t.Error("no handoff recorded before the action ran")
 		}
-		second = u2.Apply(ctx, p2.Candidate)
+		second = u2.Apply(ctx, p2.Candidate, Operation{})
 		return ActionDone, errors.New("installer failed")
 	}}
 	p1, err := u1.Check(bg)
 	must(t, err)
-	if err = u1.Apply(bg, p1.Candidate); err == nil {
+	if err = u1.Apply(bg, p1.Candidate, Operation{}); err == nil {
 		t.Error("the action's error was lost")
 	}
 	if !errors.Is(second, ErrBusy) {
@@ -124,7 +124,7 @@ func TestUncomparableSourceFallsBack(t *testing.T) {
 	u.Sources = []Source{empty, good}
 	p, err := u.Check(bg)
 	must(t, err)
-	must(t, u.Apply(bg, p.Candidate))
+	must(t, u.Apply(bg, p.Candidate, Operation{}))
 }
 
 func TestHandoffTimeoutClosesEdgeAtOnce(t *testing.T) {
@@ -181,7 +181,7 @@ func rolledBackUpdater(t *testing.T) *Updater {
 	u := memUpdater(t, t.TempDir(), manifestOf("app", dataRel("2.0.0")), "1.0.0")
 	p, err := u.Check(bg)
 	must(t, err)
-	must(t, u.Apply(bg, p.Candidate))
+	must(t, u.Apply(bg, p.Candidate, Operation{}))
 	j, err := u.journal()
 	must(t, err)
 	must(t, j.Rollback(bg))

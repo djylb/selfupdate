@@ -81,13 +81,13 @@ func TestJournalFilesystem(t *testing.T) {
 	j := JournalFor(target)
 	j.FS = backend
 
-	s, err := j.Stage(t.Context(), target)
+	s, err := j.Stage(t.Context(), ReplaceOptions{Pending: true}, target)
 	must(t, err)
 	if _, err := j.Startup(t.Context(), 1); !errors.Is(err, ErrBusy) {
 		t.Fatalf("live staging: %v", err)
 	}
 	must(t, backend.WriteFile(s.Paths()[0], []byte("new"), 0o644))
-	must(t, s.Replace(t.Context(), ReplaceOptions{Pending: true}))
+	must(t, s.Replace(t.Context()))
 	if got, err := backend.ReadFile(target); string(got) != "new" || err != nil {
 		t.Fatalf("installed %q", got)
 	}
@@ -102,11 +102,11 @@ func TestJournalFilesystem(t *testing.T) {
 		t.Fatalf("filesystem operations: locks %v, replacements %v, syncs %v", backend.locked, backend.replaced, backend.synced)
 	}
 	outside := "../outside"
-	if _, err := j.Stage(t.Context(), outside); !errors.Is(err, fs.ErrInvalid) {
+	if _, err := j.Stage(t.Context(), ReplaceOptions{}, outside); !errors.Is(err, fs.ErrInvalid) {
 		t.Fatalf("target outside filesystem root: %v", err)
 	}
 	j.Path = outside
-	if _, err := j.Stage(t.Context(), target); !errors.Is(err, fs.ErrInvalid) {
+	if _, err := j.Stage(t.Context(), ReplaceOptions{}, target); !errors.Is(err, fs.ErrInvalid) {
 		t.Fatalf("journal outside filesystem root: %v", err)
 	}
 }
@@ -118,7 +118,7 @@ func TestUpdaterFilesystem(t *testing.T) {
 	u.State = nil
 	u.Files = []File{{Target: "target"}}
 	must(t, backend.WriteFile("target", []byte("old"), 0o644))
-	plan, err := u.Update(t.Context())
+	plan, err := u.Update(t.Context(), Operation{})
 	must(t, err)
 	if plan.Candidate == nil {
 		t.Fatal("no candidate")
@@ -139,7 +139,7 @@ func TestUpdaterFilesystem(t *testing.T) {
 func TestRecoverStagedFilesystemDirectory(t *testing.T) {
 	backend := new(rt.MemoryFS)
 	j := Journal{FS: backend, Path: "update.json"}
-	s, err := j.Stage(t.Context(), "assets[old]")
+	s, err := j.Stage(t.Context(), ReplaceOptions{}, "assets[old]")
 	must(t, err)
 	staged := s.Paths()[0]
 	child := path.Join(staged, "nested")

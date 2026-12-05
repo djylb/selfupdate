@@ -688,7 +688,7 @@ func sameVersion(a, b string) bool {
 // version refusing the running one does not end it: Update goes on with the
 // next way. It never downgrades: a downgrade stays in the plan for the caller
 // to apply.
-func (u *Updater) Update(ctx context.Context) (*Plan, error) {
+func (u *Updater) Update(ctx context.Context, op Operation) (*Plan, error) {
 	tried := map[string]bool{}
 	for {
 		plan, err := u.Check(ctx)
@@ -700,7 +700,7 @@ func (u *Updater) Update(ctx context.Context) (*Plan, error) {
 			return plan, nil
 		}
 		tried[c.Version] = true
-		err = u.Apply(ctx, c)
+		err = u.Apply(ctx, c, op)
 		if errors.Is(err, ErrUpgradeFromRejected) {
 			again, cerr := u.Check(ctx)
 			if cerr == nil && again.Candidate != nil && !tried[again.Candidate.Version] {
@@ -722,17 +722,34 @@ func (u *Updater) Update(ctx context.Context) (*Plan, error) {
 //
 // Apply checks the journal before downloading anything: while another
 // update is pending or in progress, or a finished one left files that
-// cannot be deleted yet, it fails with [ErrBusy] at once.
-func (u *Updater) Apply(ctx context.Context, c *Candidate) error {
-	return u.install(ctx, c, true)
+// cannot be deleted yet, it fails with [ErrBusy] at once. Otherwise it
+// records the update under op (see [Journal.Operation]) before the
+// download; a failure from then on is recorded with the step that failed:
+// [ReasonDownload], [ReasonExtract], [ReasonVerify], [ReasonState] or
+// [ReasonReplace]. An update run by an [ActionFunc], or with DryRun set,
+// is not recorded. From the record on, [Journal.Recover] and
+// [Journal.Startup] in another process return [ErrBusy] until Apply ends.
+func (u *Updater) Apply(ctx context.Context, c *Candidate, op Operation) error {
+	return u.install(ctx, c, op, true)
 }
 
 // Install installs c at once, with no confirmation step. It suits data
 // files, such as rule databases, and programs that do not check their own
-// health. The replaced files are deleted when the swap succeeds.
-func (u *Updater) Install(ctx context.Context, c *Candidate) error {
-	return u.install(ctx, c, false)
+// health. The replaced files are deleted when the swap succeeds. It
+// records op as [Updater.Apply] does.
+func (u *Updater) Install(ctx context.Context, c *Candidate, op Operation) error {
+	return u.install(ctx, c, op, false)
 }
+
+// Reasons [Updater] records for a failed operation (see [PhaseFailed]).
+const (
+	ReasonDownload = "download"
+	ReasonExtract  = "extract"
+	ReasonVerify   = "verify"
+	// ReasonState means the updater state could not be written, or an
+	// installer outside this process owns the installation.
+	ReasonState = "state"
+)
 
 func executable(p string) (string, error) {
 	if p == "" {
@@ -798,7 +815,7 @@ func allAbs(files []File) bool {
 	return true
 }
 
-func (u *Updater) install(ctx context.Context, c *Candidate, pending bool) (err error) {
+func (u *Updater) install(ctx context.Context, c *Candidate, op Operation, pending bool) (err error) {
 	if c == nil || c.from != u {
 		return ErrNotChecked
 	}
@@ -858,6 +875,24 @@ func (u *Updater) install(ctx context.Context, c *Candidate, pending bool) (err 
 	if kind == actionReplace && !a.Format.archive() && (len(files) != 1 || files[0].Dir) {
 		return fmt.Errorf("selfupdate: a %v artifact installs exactly one file", a.Format)
 	}
+	opts := ReplaceOptions{Operation: op, Version: c.Version, Previous: c.Current, Digest: a.Digest(), Pending: pending}
+	if u.DryRun {
+		opts.Operation = Operation{} // nothing is installed: keep the last record
+	}
+	var staged *Staged
+	reason := ReasonDownload
+	if kind == actionReplace {
+		targets := make([]string, len(files))
+		for i, f := range files {
+			targets[i] = f.Target
+		}
+		// Recorded before the download, so that the operation is known
+		// from now on, also to a later process.
+		if staged, err = j.Stage(ctx, opts, targets...); err != nil {
+			return err
+		}
+		defer func() { err = errors.Join(err, staged.Abort(context.WithoutCancel(ctx), reason)) }()
+	}
 	dir := u.DownloadDir
 	if dir == "" {
 		if dir, err = os.MkdirTemp("", "selfupdate-"); err != nil {
@@ -877,15 +912,7 @@ func (u *Updater) install(ctx context.Context, c *Candidate, pending bool) (err 
 	if kind != actionReplace {
 		return u.runAction(ctx, c, kind, st, f)
 	}
-	targets := make([]string, len(files))
-	for i, f := range files {
-		targets[i] = f.Target
-	}
-	staged, err := j.Stage(ctx, targets...)
-	if err != nil {
-		return err
-	}
-	defer func() { err = errors.Join(err, staged.Abort(context.WithoutCancel(ctx))) }()
+	reason = ReasonExtract
 	// A member installed at several targets is extracted once and copied.
 	var members []Member
 	first := map[string]string{} // member name -> staged path
@@ -919,6 +946,7 @@ func (u *Updater) install(ctx context.Context, c *Candidate, pending bool) (err 
 			}
 		}
 	}
+	reason = ReasonVerify
 	if u.Verify != nil {
 		if err := u.Verify(ctx, c, staged.Paths(), f); err != nil {
 			return err
@@ -927,7 +955,7 @@ func (u *Updater) install(ctx context.Context, c *Candidate, pending bool) (err 
 	if u.DryRun {
 		return nil
 	}
-	opts := ReplaceOptions{Version: c.Version, Previous: c.Current, Digest: a.Digest(), Pending: pending}
+	reason = ReasonState
 	if st != nil {
 		at := &Handoff{At: u.now(), From: c.Current, To: c.Version, Digest: opts.Digest}
 		if err := st.Update(ctx, func(d *StateData) error {
@@ -943,7 +971,8 @@ func (u *Updater) install(ctx context.Context, c *Candidate, pending bool) (err 
 			return err
 		}
 	}
-	if err := staged.Replace(ctx, opts); err != nil {
+	reason = ReasonReplace
+	if err := staged.Replace(ctx); err != nil {
 		if st != nil {
 			err = errors.Join(err, st.Update(context.WithoutCancel(ctx), func(d *StateData) error {
 				d.Attempt = nil

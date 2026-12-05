@@ -422,7 +422,7 @@ func TestUpdaterRejectedRoutesOn(t *testing.T) {
 		}
 		return nil
 	}
-	plan, err := u.Update(t.Context())
+	plan, err := u.Update(t.Context(), Operation{})
 	must(t, err)
 	if plan.Candidate.Version != "1.9.4" || !slices.Equal(tried, []string{"2.2.0", "2.1.0", "2.0.0", "1.9.4"}) {
 		t.Fatalf("plan %+v tried %v", plan.Candidate, tried)
@@ -544,7 +544,7 @@ func TestUpdaterAction(t *testing.T) {
 		got = a
 		return ActionHandedOff, nil
 	}}
-	if _, err := u.Update(t.Context()); err != nil {
+	if _, err := u.Update(t.Context(), Operation{}); err != nil {
 		t.Fatal(err)
 	}
 	if string(got.Params) != `{"entry":"install"}` || got.Artifact == nil || len(got.StateSnapshot) == 0 || readFile(t, e.exe) != "app 1.0.0" {

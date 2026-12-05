@@ -23,6 +23,9 @@ var (
 	ErrNotPending     = errors.New("selfupdate: no update awaits confirmation")
 	ErrCorruptJournal = errors.New("selfupdate: corrupt journal")
 	ErrStageEnded     = errors.New("selfupdate: staged update has ended")
+	// ErrUnknownOperation means the journal holds no record of the
+	// operation: it was never recorded, or a later one replaced its record.
+	ErrUnknownOperation = errors.New("selfupdate: unknown operation")
 )
 
 // Status is what [Journal.Recover], [Journal.Startup] and [Journal.Peek]
@@ -70,8 +73,25 @@ func (s Status) String() string {
 	return fmt.Sprintf("Status(%d)", int(s))
 }
 
+// Operation names an update so that its progress and result can be
+// queried with [Journal.Operation], also after the update finished and the
+// program restarted. The journal keeps the record of the current update
+// and of the last finished one.
+type Operation struct {
+	// Meta is opaque data of the caller, kept with the record.
+	Meta map[string]string `json:"meta,omitempty"`
+	// ID names the update. Empty means the update is not recorded for
+	// [Journal.Operation]. Use a new ID for every request: a request
+	// refused before it was recorded leaves the record of an earlier
+	// update with the same ID.
+	ID string `json:"id"`
+}
+
 // Outcome describes the update recorded in a journal.
 type Outcome struct {
+	// Operation is the operation of the update, as passed in
+	// [ReplaceOptions].
+	Operation Operation
 	// Version is the version that was installed by the update, as passed
 	// in [ReplaceOptions]. After a rollback it names the version that
 	// failed; see [Updater.RecordOutcome].
@@ -101,6 +121,8 @@ const (
 	// RollbackInterrupted means the swap itself was cut short, as by a power
 	// failure, which says nothing about the new version.
 	RollbackInterrupted
+	// RollbackRequested means [Journal.Rollback] undid the update.
+	RollbackRequested
 )
 
 // Replacement pairs a staged file or directory with the one it replaces.
@@ -114,9 +136,12 @@ type Replacement struct {
 	Target string
 }
 
-// ReplaceOptions controls how a replacement is recorded.
+// ReplaceOptions describes an update for the journal.
 type ReplaceOptions struct {
-	// Version, Previous and Digest are recorded for [Outcome].
+	// Operation names the update for [Journal.Operation].
+	Operation Operation
+	// Version, Previous and Digest are recorded for [Outcome] and
+	// [OperationStatus].
 	Version, Previous, Digest string
 	// Pending keeps the backups and leaves the update awaiting
 	// [Journal.Commit]; otherwise the replacement is final at once.
@@ -177,6 +202,7 @@ const (
 	phasePending   = "pending"
 	phaseRestoring = "restoring"
 	phaseCleanup   = "cleanup"
+	phaseDone      = "done" // the record of the last finished operation
 	backupSuffix   = ".selfupdate-old"
 )
 
@@ -189,7 +215,10 @@ type journalFile struct {
 }
 
 type journalState struct {
+	Op       *Operation    `json:"op,omitempty"`
 	Phase    string        `json:"phase"`
+	Result   string        `json:"result,omitempty"` // set once the update ends
+	Reason   string        `json:"reason,omitempty"` // why it failed
 	Version  string        `json:"version,omitempty"`
 	Previous string        `json:"previous,omitempty"`
 	Digest   string        `json:"digest,omitempty"`
@@ -385,9 +414,10 @@ func (j Journal) Replace(ctx context.Context, set []Replacement, opts ReplaceOpt
 	})
 }
 
-// Staged is an update whose paths are recorded before the new files are
-// written, so that a crash while preparing them leaves nothing behind:
-// the next [Journal.Recover] deletes them. A Staged holds a lock until
+// Staged is an update recorded before its new files are written, so that a
+// crash while preparing them leaves nothing behind: the next
+// [Journal.Recover] deletes them. Its operation is recorded as accepted
+// from Stage on. A Staged holds a lock until
 // [Staged.Replace] succeeds or [Staged.Abort] is called, and recovery
 // treats the update as in progress meanwhile, so always end it; deferring
 // Abort is the simplest way. Its methods may be called from any
@@ -396,15 +426,16 @@ type Staged struct {
 	lock     io.Closer // nil once ended
 	j        Journal
 	files    []journalFile
+	opts     ReplaceOptions
 	mu       sync.Mutex
 	replaced bool
 }
 
-// Stage records an update of targets (files or directories) and returns
-// the paths to write the new ones to, in the order of targets. The paths
-// do not exist yet. Call [Staged.Replace] when they are written, or
-// [Staged.Abort].
-func (j Journal) Stage(ctx context.Context, targets ...string) (*Staged, error) {
+// Stage records an update of targets (files or directories), described by
+// opts, and returns the paths to write the new ones to, in the order of
+// targets. The paths do not exist yet. Call [Staged.Replace] when they are
+// written, or [Staged.Abort].
+func (j Journal) Stage(ctx context.Context, opts ReplaceOptions, targets ...string) (*Staged, error) {
 	if len(targets) == 0 {
 		return nil, errors.New("selfupdate: nothing to stage")
 	}
@@ -433,11 +464,13 @@ func (j Journal) Stage(ctx context.Context, targets ...string) (*Staged, error) 
 		if err != nil {
 			return err
 		}
-		if err := j.save(&journalState{Phase: phaseStaging, Files: files}); err != nil {
+		st := journalState{Phase: phaseStaging, Files: files}
+		st.describe(opts)
+		if err := j.save(&st); err != nil {
 			closeQuietly(sl)
 			return err
 		}
-		s = &Staged{lock: sl, j: j, files: files}
+		s = &Staged{lock: sl, j: j, files: files, opts: opts}
 		return nil
 	})
 	if err != nil {
@@ -455,11 +488,12 @@ func (s *Staged) Paths() []string {
 	return out
 }
 
-// Replace swaps the staged files into place like [Journal.Replace]. If it
-// fails before anything was swapped, the update stays staged and Abort
-// deletes it; once swapping started, a failure restores the old files and
-// ends the update.
-func (s *Staged) Replace(ctx context.Context, opts ReplaceOptions) error {
+// Replace swaps the staged files into place like [Journal.Replace], with
+// the options given to [Journal.Stage]. If it fails before anything was
+// swapped, the update stays staged and Abort deletes it; once swapping
+// started, a failure restores the old files and ends the update, recorded
+// as failed.
+func (s *Staged) Replace(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.lock == nil {
@@ -479,7 +513,7 @@ func (s *Staged) Replace(ctx context.Context, opts ReplaceOptions) error {
 			nf.Trash = f.Trash
 			files[i] = nf
 		}
-		err := s.j.apply(&journalState{Files: files}, opts)
+		err := s.j.apply(&journalState{Files: files}, s.opts)
 		if err == nil {
 			s.replaced = true
 			s.end()
@@ -492,14 +526,16 @@ func (s *Staged) Replace(ctx context.Context, opts ReplaceOptions) error {
 	})
 }
 
-// Abort deletes the staged files and ends the update. After a successful
+// Abort deletes the staged files and ends the update, recorded as failed
+// for reason, such as the step that failed. After a successful
 // [Staged.Replace] it does nothing, so it can be deferred right after
 // [Journal.Stage].
 //
 // ctx bounds the wait for another operation on the journal. If it ends
 // first, the update still ends but stays recorded, and the next
-// [Journal.Recover] or [Journal.Startup] deletes the staged files.
-func (s *Staged) Abort(ctx context.Context) error {
+// [Journal.Recover] or [Journal.Startup] deletes the staged files and
+// records the failure with reason [ReasonInterrupted].
+func (s *Staged) Abort(ctx context.Context, reason string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.lock == nil {
@@ -512,7 +548,9 @@ func (s *Staged) Abort(ctx context.Context) error {
 			// The journal was removed from outside: delete what is ours.
 			return s.j.removeStaged(s.files)
 		}
-		return s.j.dropStaging(s.files)
+		st := journalState{Files: s.files}
+		st.describe(s.opts)
+		return s.j.dropStaging(&st, reason)
 	})
 }
 
@@ -546,8 +584,13 @@ func (j Journal) removeStaged(files []journalFile) error {
 	return nil
 }
 
-func (j Journal) dropStaging(files []journalFile) error {
-	if err := j.removeStaged(files); err != nil {
+// dropStaging deletes the staged files of st and ends it as failed.
+func (j Journal) dropStaging(st *journalState, reason string) error {
+	if err := j.removeStaged(st.Files); err != nil {
+		return err
+	}
+	st.Result, st.Reason = resultFailed, reason
+	if err := j.keepRecord(st); err != nil {
 		return err
 	}
 	return j.remove()
@@ -658,12 +701,14 @@ func (j Journal) apply(st *journalState, opts ReplaceOptions) error {
 			return fmt.Errorf("selfupdate: stale backup: %w", err)
 		}
 	}
-	st.Phase, st.Version, st.Previous, st.Digest = phaseApplying, opts.Version, opts.Previous, opts.Digest
+	st.Phase = phaseApplying
+	st.describe(opts)
 	if err := j.save(st); err != nil {
 		return err
 	}
 	for _, f := range st.Files {
 		if err := j.swap(f); err != nil {
+			st.Result, st.Reason = resultFailed, ReasonReplace
 			return errors.Join(err, j.restore(st))
 		}
 	}
@@ -701,6 +746,9 @@ func (j Journal) fileExists(p string) (bool, error) {
 func (j Journal) restore(st *journalState) error {
 	if st.Phase != phaseRestoring {
 		st.Phase = phaseRestoring
+		if st.Result == "" {
+			st.Result = resultRolledBack
+		}
 		if err := j.save(st); err != nil {
 			return err
 		}
@@ -765,6 +813,9 @@ func (j Journal) restoreFile(f journalFile) error {
 func (j Journal) cleanup(st *journalState) error {
 	if st.Phase != phaseCleanup {
 		st.Phase = phaseCleanup
+		if st.Result == "" {
+			st.Result = resultCommitted
+		}
 		if err := j.save(st); err != nil {
 			return err
 		}
@@ -785,6 +836,9 @@ func (j Journal) cleanup(st *journalState) error {
 	if left {
 		return nil
 	}
+	if err := j.keepRecord(st); err != nil {
+		return err
+	}
 	return j.remove()
 }
 
@@ -797,7 +851,7 @@ func (j Journal) Peek() (Outcome, error) {
 	if err != nil || !ok {
 		return Outcome{Status: StatusIdle}, err
 	}
-	out := Outcome{Version: st.Version, Previous: st.Previous, Digest: st.Digest, Boots: st.Boots}
+	out := st.outcome()
 	switch st.Phase {
 	case phaseCleanup:
 		return Outcome{Status: StatusCleanup}, nil
@@ -821,7 +875,7 @@ func (j Journal) Peek() (Outcome, error) {
 //   - a pending update is reported (StatusPending) and left alone.
 //
 // It returns [ErrBusy] while a live [Staged] (in this or another process)
-// holds the journal. An absent journal requires no write access.
+// holds the journal, which with [Updater] includes the download. An absent journal requires no write access.
 func (j Journal) Recover(ctx context.Context) (Outcome, error) {
 	return j.recover(ctx, 0)
 }
@@ -860,7 +914,7 @@ func (j Journal) recover(ctx context.Context, maxBoots int) (Outcome, error) {
 		if err != nil || !ok {
 			return err
 		}
-		out = Outcome{Version: st.Version, Previous: st.Previous, Digest: st.Digest, Boots: st.Boots}
+		out = st.outcome()
 		switch st.Phase {
 		case phaseCleanup:
 			out = Outcome{}
@@ -875,7 +929,7 @@ func (j Journal) recover(ctx context.Context, maxBoots int) (Outcome, error) {
 			}
 			defer closeQuietly(sl)
 			out = Outcome{}
-			return j.dropStaging(st.Files)
+			return j.dropStaging(&st, ReasonInterrupted)
 		case phasePending:
 			if maxBoots == 0 {
 				out.Status = StatusPending
@@ -948,6 +1002,9 @@ func (j Journal) Rollback(ctx context.Context) error {
 		}
 		if !ok || (st.Phase != phasePending && st.Phase != phaseApplying && st.Phase != phaseRestoring) {
 			return ErrNotPending
+		}
+		if st.Cause == RollbackNone {
+			st.Cause = RollbackRequested
 		}
 		return j.restore(&st)
 	})
