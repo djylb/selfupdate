@@ -104,6 +104,16 @@ func (osFilesystem) Replace(from, to string) error {
 	})
 }
 
+func (osFilesystem) RenameNoReplace(from, to string) error {
+	dir := filepath.Dir(to)
+	if filepath.Dir(from) != dir {
+		return &os.LinkError{Op: "renamenoreplace", Old: from, New: to, Err: fs.ErrInvalid}
+	}
+	return withOSDir(dir, func(f *rt.OSFS) error {
+		return f.RenameNoReplace(filepath.Base(from), filepath.Base(to))
+	})
+}
+
 func (osFilesystem) SyncDir(name string) error {
 	return withOSDir(name, func(f *rt.OSFS) error { return f.SyncDir(".") })
 }
@@ -213,6 +223,10 @@ func (f publishDir) Create(name string, mode fs.FileMode) (rt.WriteFileHandle, e
 
 func (f publishDir) Replace(from, to string) error {
 	return f.FS.Replace(filepath.Join(f.dir, from), filepath.Join(f.dir, to))
+}
+
+func (f publishDir) RenameNoReplace(from, to string) error {
+	return f.FS.RenameNoReplace(filepath.Join(f.dir, from), filepath.Join(f.dir, to))
 }
 
 func (f publishDir) Remove(name string) error {

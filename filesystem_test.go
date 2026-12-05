@@ -4,7 +4,9 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"os"
 	"path"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -151,5 +153,23 @@ func TestRecoverStagedFilesystemDirectory(t *testing.T) {
 	}
 	if _, err := backend.Stat(staged); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("staging directory remains: %v", err)
+	}
+}
+
+func TestOSFilesystemRenameNoReplace(t *testing.T) {
+	dir := t.TempDir()
+	a, b := filepath.Join(dir, "a"), filepath.Join(dir, "b")
+	must(t, os.WriteFile(a, []byte("a"), 0o600))
+	must(t, os.WriteFile(b, []byte("b"), 0o600))
+	if err := (osFilesystem{}).RenameNoReplace(a, b); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("existing target: %v", err)
+	}
+	must(t, os.Remove(b))
+	must(t, (osFilesystem{}).RenameNoReplace(a, b))
+	if data, err := os.ReadFile(b); err != nil || string(data) != "a" {
+		t.Fatalf("moved file: %q %v", data, err)
+	}
+	if _, err := os.Stat(a); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("source remains: %v", err)
 	}
 }
