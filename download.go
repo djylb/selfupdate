@@ -167,16 +167,21 @@ func Download(ctx context.Context, src Source, a Artifact, dst string, o Downloa
 // over, and so does a resumed prefix that turns out not to match. A dst
 // that already holds the whole content needs no request. Only the digests
 // the artifact lists are computed.
+// ctx is checked between reads, including reads of a cached prefix. A Source
+// must make its own blocking reads cancelable.
 func DownloadTo(ctx context.Context, src Source, a Artifact, dst Dest, o DownloadOptions) error {
 	limit, err := o.limit(&a)
 	if err != nil {
+		return err
+	}
+	if err = ctx.Err(); err != nil {
 		return err
 	}
 	if _, err = dst.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
 	h := newHasher(a)
-	have, err := io.Copy(h, io.LimitReader(dst, limit+1))
+	have, err := io.Copy(h, downloadInput(ctx, dst, limit+1))
 	if err != nil {
 		return err
 	}
@@ -187,6 +192,9 @@ func DownloadTo(ctx context.Context, src Source, a Artifact, dst Dest, o Downloa
 		have = 0
 	}
 	for resumed := have > 0; ; resumed = false {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
 		complete := resumed && a.compare(have, h.sum()) == nil
 		if !complete && (a.Size == UnknownSize || have < a.Size) {
 			if have, err = fetch(ctx, src, a, dst, h, have, limit, o.Progress); err != nil {
@@ -229,8 +237,11 @@ func fetch(ctx context.Context, src Source, a Artifact, f Dest, h *hasher, have,
 		return 0, err
 	}
 	w := &progressWriter{w: io.MultiWriter(f, h), done: start, total: a.Size, fn: progress}
-	n, err := io.Copy(w, io.LimitReader(r, limit-start+1))
+	n, err := io.Copy(w, downloadInput(ctx, r, limit-start+1))
 	if err != nil {
+		return 0, err
+	}
+	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
 	switch got := start + n; {
@@ -241,6 +252,22 @@ func fetch(ctx context.Context, src Source, a Artifact, f Dest, h *hasher, have,
 	default:
 		return got, nil
 	}
+}
+
+type downloadReader struct {
+	ctx context.Context //nolint:containedctx // io.Reader carries the transfer context between reads.
+	io.LimitedReader
+}
+
+func downloadInput(ctx context.Context, r io.Reader, n int64) *downloadReader {
+	return &downloadReader{ctx: ctx, LimitedReader: io.LimitedReader{R: r, N: n}}
+}
+
+func (r *downloadReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.LimitedReader.Read(p)
 }
 
 func restart(f Dest, h *hasher) error {

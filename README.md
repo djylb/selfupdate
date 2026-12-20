@@ -499,6 +499,18 @@ replacement needs atomic `Replace` and staged handles that support `Sync`.
 Directory extraction needs a filesystem with `MkdirAll`. To replace an
 entry whose permissions differ from those of the staged entry, supply a
 filesystem with `Chmod` or stage the new entry with matching permissions.
+Replacing a directory also syncs its regular files and directory entries
+before installation, so the staged tree must be readable. Links and other
+special entries are preserved without opening or following them. A custom
+filesystem that supports symbolic links must expose `Lstat(name string)
+(fs.FileInfo, error)`; without it, `Stat` must describe entries themselves.
+Enumeration uses a filesystem's `ReadDir(name string) ([]fs.DirEntry,
+error)` or its opened directory's `ReadDir(int) ([]fs.DirEntry, error)`
+when available. A custom `Glob` fallback must return every matching entry
+or an error. The standard `fs.Glob` suppresses I/O errors, so a custom
+filesystem backed by fallible storage should expose one of the `ReadDir`
+interfaces instead. Enumeration and sync errors stop the replacement
+before any installed target is moved.
 On systems whose OS file locking reports `errors.ErrUnsupported`, supply
 a filesystem with an exclusive lock implementation.
 

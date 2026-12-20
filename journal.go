@@ -166,7 +166,15 @@ type Journal struct {
 	// Clock supplies retry deadlines and timers. Nil uses the system clock.
 	Clock timeshim.Clock
 	// FS supplies journal and installation file operations. Nil uses native
-	// OS paths. When set, paths are slash-separated names in FS.
+	// OS paths. When set, paths are slash-separated names in FS. A filesystem
+	// supporting symbolic links must also provide Lstat(name string)
+	// (fs.FileInfo, error), so staged directory trees can be synced without
+	// following links. Without Lstat, Stat must describe entries themselves.
+	// Directory enumeration uses ReadDir(name string) ([]fs.DirEntry, error)
+	// when available, then a directory handle's ReadDir method, then Glob.
+	// A Glob fallback must return all matching entries or an error; the
+	// standard fs.Glob, which suppresses I/O errors, is not sufficient for
+	// a custom filesystem backed by fallible storage.
 	FS rt.FS
 	// Path is the journal file.
 	Path string
@@ -390,9 +398,12 @@ func (j Journal) move(from, to string) error {
 }
 
 // Replace swaps every staged file or directory into place, keeping the
-// replaced ones as backups. If any step fails, the ones already swapped
-// are restored. With [ReplaceOptions.Pending] the update then awaits
-// [Journal.Commit]; otherwise the backups are removed at once.
+// replaced ones as backups. If installation or recording its final state
+// fails, restoration is attempted before returning the error. With
+// [ReplaceOptions.Pending] the update then awaits [Journal.Commit];
+// otherwise the backups are removed at once. After commitment is recorded,
+// a cleanup error leaves the installed files in place; [Journal.Recover]
+// retries the cleanup.
 //
 // On Unix each existing regular file stays at its path until a single
 // rename replaces it. Rollback does the same. Directory swaps and native
@@ -405,7 +416,9 @@ func (j Journal) move(from, to string) error {
 // The new files take the permission bits (setuid, setgid and sticky bits
 // are dropped) and, where the process may set them, the owner and group
 // of the files they replace; for a directory this applies to the
-// directory itself.
+// directory itself. Regular files and directory entries in a staged tree
+// are synced before replacement. The staged tree must be readable; symbolic
+// links and other special entries are preserved without opening them.
 func (j Journal) Replace(ctx context.Context, set []Replacement, opts ReplaceOptions) error {
 	if len(set) == 0 {
 		return errors.New("selfupdate: nothing to replace")
@@ -414,6 +427,16 @@ func (j Journal) Replace(ctx context.Context, set []Replacement, opts ReplaceOpt
 		if err := j.idle(); err != nil {
 			return err
 		}
+		// Actions reserve the installation with the stage lock while the
+		// journal stays idle. Direct replacements must honor that owner too.
+		sl, err := j.tryLock(ctx, j.stageLock())
+		if errors.Is(err, fs.ErrExist) {
+			return ErrBusy
+		}
+		if err != nil {
+			return err
+		}
+		defer closeQuietly(sl)
 		files := make([]journalFile, 0, len(set))
 		for _, r := range set {
 			f, err := j.newJournalFile(r.Target, r.Staged)
@@ -482,6 +505,9 @@ func (j Journal) Stage(ctx context.Context, opts ReplaceOptions, targets ...stri
 			closeQuietly(sl)
 			return err
 		}
+		// describe cloned the caller's metadata. Keep that same snapshot
+		// for later phases instead of retaining the input map.
+		opts.Operation = st.operation()
 		s = &Staged{lock: sl, j: j, files: files, opts: opts}
 		return nil
 	})
@@ -503,8 +529,10 @@ func (s *Staged) Paths() []string {
 // Replace swaps the staged files into place like [Journal.Replace], with
 // the options given to [Journal.Stage]. If it fails before anything was
 // swapped, the update stays staged and Abort deletes it; once swapping
-// started, a failure restores the old files and ends the update, recorded
-// as failed.
+// started, an installation failure attempts to restore the old files and
+// records the update as failed. An error cleaning up an already committed
+// update leaves its installed files in place; [Journal.Recover] retries
+// the cleanup.
 func (s *Staged) Replace(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -686,17 +714,13 @@ func (j Journal) prepare(f *journalFile) error {
 	// our access. Sync after the changes, including for caller-staged files.
 	var file rt.ReadFileHandle
 	if sfi.Mode().IsRegular() {
-		if native, ok := j.filesystem().(interface {
-			openForSync(name string) (*os.File, error)
-		}); ok {
-			file, err = native.openForSync(f.Staged)
-		} else {
-			file, err = j.filesystem().Open(f.Staged)
-		}
+		file, err = j.openForSync(f.Staged)
 		if err != nil {
 			return err
 		}
 		defer closeQuietly(file)
+	} else if err := j.syncDirTree(f.Staged); err != nil {
+		return err
 	}
 	if f.Existed {
 		if err := j.matchMetadata(f.Staged, sfi, fi); err != nil {
@@ -708,6 +732,12 @@ func (j Journal) prepare(f *journalFile) error {
 			return err
 		}
 		step("synced " + j.base(f.Staged))
+	} else {
+		// Persist the root's metadata changes as well as its children.
+		if err := j.filesystem().SyncDir(f.Staged); err != nil {
+			return err
+		}
+		step("synced directory metadata " + j.base(f.Staged))
 	}
 	return nil
 }
@@ -767,7 +797,17 @@ func (j Journal) apply(st *journalState, opts ReplaceOptions) error {
 	}
 	if opts.Pending {
 		st.Phase = phasePending
-		return j.save(st)
+		if err := j.save(st); err != nil {
+			st.Result, st.Reason = resultFailed, ReasonReplace
+			return errors.Join(err, j.restore(st))
+		}
+		return nil
+	}
+	// Recording an immediate commit is still part of installation. No
+	// backup has been deleted yet, so a publication error can be rolled back.
+	if err := j.beginCleanup(st); err != nil {
+		st.Result, st.Reason = resultFailed, ReasonReplace
+		return errors.Join(err, j.restore(st))
 	}
 	return j.cleanup(st)
 }
@@ -872,19 +912,25 @@ func (j Journal) restoreFile(f journalFile) error {
 	return j.filesystem().SyncDir(j.dir(f.Target))
 }
 
-// cleanup marks the update as finished and deletes what it left: backups
-// (after a commit), trash and staged files. What cannot be deleted yet,
-// such as a running executable on Windows, stays listed and is deleted by
-// a later call.
-func (j Journal) cleanup(st *journalState) error {
+// beginCleanup records the final state before any backup is deleted.
+func (j Journal) beginCleanup(st *journalState) error {
 	if st.Phase != phaseCleanup {
 		st.Phase = phaseCleanup
 		if st.Result == "" {
 			st.Result = resultCommitted
 		}
-		if err := j.save(st); err != nil {
-			return err
-		}
+		return j.save(st)
+	}
+	return nil
+}
+
+// cleanup marks the update as finished and deletes what it left: backups
+// (after a commit), trash and staged files. What cannot be deleted yet,
+// such as a running executable on Windows, stays listed and is deleted by
+// a later call.
+func (j Journal) cleanup(st *journalState) error {
+	if err := j.beginCleanup(st); err != nil {
+		return err
 	}
 	left := false
 	for _, f := range st.Files {
@@ -1043,6 +1089,8 @@ func (j Journal) recover(ctx context.Context, maxBoots int) (Outcome, error) {
 
 // Commit confirms a pending update: the backups are deleted and the
 // update can no longer be rolled back.
+// Once commitment is recorded, a cleanup error does not undo it;
+// [Journal.Recover] can finish cleanup.
 func (j Journal) Commit(ctx context.Context) error {
 	if !j.exists() {
 		return ErrNotPending

@@ -916,14 +916,18 @@ func (u *Updater) install(ctx context.Context, c *Candidate, op Operation, pendi
 	// A member installed at several targets is extracted once and copied.
 	var members []Member
 	first := map[string]string{} // member name -> staged path
-	var copies [][2]string       // from, to
+	type stagedCopy struct {
+		from, to string
+		mode     fs.FileMode
+	}
+	var copies []stagedCopy
 	for i, p := range staged.Paths() {
 		fl := files[i]
 		if fl.Dir {
 			continue
 		}
 		if from, ok := first[fl.Member]; ok {
-			copies = append(copies, [2]string{from, p})
+			copies = append(copies, stagedCopy{from, p, fl.Mode})
 			continue
 		}
 		first[fl.Member] = p
@@ -935,7 +939,7 @@ func (u *Updater) install(ctx context.Context, c *Candidate, op Operation, pendi
 		}
 	}
 	for _, c := range copies {
-		if err := j.copyStaged(c[0], c[1]); err != nil {
+		if err := j.copyStaged(c.from, c.to, c.mode); err != nil {
 			return err
 		}
 	}
@@ -1112,8 +1116,8 @@ func clearHandoff(ctx context.Context, st State) error {
 }
 
 // copyStaged copies the staged file from to the staging path to, with the
-// same permission bits. Like extraction it never replaces an existing file.
-func (j Journal) copyStaged(from, to string) error {
+// target's configured permission bits. Like extraction it never replaces an existing file.
+func (j Journal) copyStaged(from, to string, mode fs.FileMode) error {
 	in, err := j.filesystem().Open(from)
 	if err != nil {
 		return err
@@ -1123,7 +1127,7 @@ func (j Journal) copyStaged(from, to string) error {
 	if err != nil {
 		return err
 	}
-	return j.writeLimited(to, fi.Mode().Perm(), in, fi.Size())
+	return j.writeLimited(to, mode, in, fi.Size())
 }
 
 // downloadKey names the download file after the content, so a resumed

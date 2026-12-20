@@ -77,6 +77,9 @@ func (osFilesystem) Remove(name string) error               { return os.Remove(n
 func (osFilesystem) RemoveAll(name string) error            { return os.RemoveAll(name) }
 func (osFilesystem) ReadFile(name string) ([]byte, error)   { return os.ReadFile(name) }
 func (osFilesystem) Glob(pattern string) ([]string, error)  { return filepath.Glob(pattern) }
+func (osFilesystem) ReadDir(name string) ([]fs.DirEntry, error) {
+	return os.ReadDir(name)
+}
 func (osFilesystem) Mkdir(name string, perm fs.FileMode) error {
 	return os.Mkdir(name, perm)
 }
@@ -143,6 +146,111 @@ func (j Journal) lstat(name string) (fs.FileInfo, error) {
 		return filesystem.Lstat(name)
 	}
 	return j.filesystem().Stat(name)
+}
+
+func (j Journal) openForSync(name string) (rt.ReadFileHandle, error) {
+	if native, ok := j.filesystem().(interface {
+		openForSync(name string) (*os.File, error)
+	}); ok {
+		return native.openForSync(name)
+	}
+	return j.filesystem().Open(name)
+}
+
+// readDir prefers enumeration APIs that report read errors. Glob is only
+// a fallback for custom filesystems with the complete-or-error contract
+// documented on Journal.FS; filepath.Glob and fs.Glob suppress I/O errors.
+func (j Journal) readDir(name string) ([]fs.DirEntry, error) {
+	fsys := j.filesystem()
+	if reader, ok := fsys.(interface {
+		ReadDir(name string) ([]fs.DirEntry, error)
+	}); ok {
+		return reader.ReadDir(name)
+	}
+	dir, err := fsys.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	if reader, ok := dir.(interface {
+		ReadDir(n int) ([]fs.DirEntry, error)
+	}); ok {
+		entries, readErr := reader.ReadDir(-1)
+		return entries, errors.Join(readErr, dir.Close())
+	}
+	if err = dir.Close(); err != nil {
+		return nil, err
+	}
+	pattern := strings.NewReplacer("[", "[[]", "*", "[*]", "?", "[?]").Replace(name)
+	if j.osPaths() && filepath.Separator != '\\' {
+		pattern = strings.ReplaceAll(pattern, `\`, `\\`)
+	}
+	children, err := fsys.Glob(j.join(pattern, "*"))
+	if err != nil {
+		return nil, err
+	}
+	entries := make([]fs.DirEntry, 0, len(children))
+	for _, child := range children {
+		if j.dir(child) != name {
+			return nil, &fs.PathError{Op: "readdir", Path: child, Err: fs.ErrInvalid}
+		}
+		info, err := j.lstat(child)
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, fs.FileInfoToDirEntry(info))
+	}
+	return entries, nil
+}
+
+// syncDirTree persists the regular files and directory entries of a staged
+// tree before its backup can be discarded. Links and special entries are
+// preserved by syncing their parent, never opened or followed. A custom
+// filesystem supporting links must provide Lstat, as Journal.FS documents.
+func (j Journal) syncDirTree(name string) error {
+	fsys := j.filesystem()
+	entries, err := j.readDir(name)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		base := entry.Name()
+		if base == "." || base == ".." || j.base(base) != base {
+			return &fs.PathError{Op: "readdir", Path: base, Err: fs.ErrInvalid}
+		}
+		child := j.join(name, base)
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		switch {
+		case info.IsDir():
+			if err := j.syncDirTree(child); err != nil {
+				return err
+			}
+		case info.Mode().IsRegular():
+			if err := j.syncFile(child); err != nil {
+				return err
+			}
+		}
+	}
+	if err := fsys.SyncDir(name); err != nil {
+		return err
+	}
+	step("synced directory " + j.base(name))
+	return nil
+}
+
+func (j Journal) syncFile(name string) error {
+	file, err := j.openForSync(name)
+	if err != nil {
+		return err
+	}
+	defer closeQuietly(file)
+	if err := file.Sync(); err != nil {
+		return err
+	}
+	step("synced " + j.base(name))
+	return nil
 }
 
 func (j Journal) removeAll(name string) error {
