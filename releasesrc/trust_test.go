@@ -17,7 +17,7 @@ import (
 
 func TestTrustClientRejectsInsecureConfiguration(t *testing.T) {
 	insecure := new(tls.Config)
-	insecure.InsecureSkipVerify = true //nolint:gosec // This fixture must be rejected as insecure.
+	insecure.InsecureSkipVerify = true
 	for name, tr := range map[string]http.RoundTripper{
 		"insecure TLS": &http.Transport{TLSClientConfig: insecure},
 		"wrong name":   &http.Transport{TLSClientConfig: &tls.Config{ServerName: "elsewhere.example"}},
@@ -201,7 +201,7 @@ func TestDerivedTrustClientAlwaysVerifies(t *testing.T) {
 	templates := Templates{File: server.URL + "/{file}", SHA256: server.URL + "/{file}.sum"}
 	t.Run("artifact client skips verification", func(t *testing.T) {
 		insecure := new(tls.Config)
-		insecure.InsecureSkipVerify = true //nolint:gosec // Verify trust requests repair this deliberately insecure artifact client.
+		insecure.InsecureSkipVerify = true
 		skip := &http.Transport{TLSClientConfig: insecure}
 		s, err := Direct(templates, Config{Client: &http.Client{Transport: skip}})
 		if err != nil {

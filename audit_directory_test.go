@@ -276,8 +276,9 @@ func TestAuditDirectoryHandleEntriesPreserveLinks(t *testing.T) {
 	}
 	got, err := os.Readlink(filepath.Join(dir, "assets", "link"))
 	must(t, err)
-	if got != destination {
-		t.Errorf("link points to %q, want %q", got, destination)
+	// os.Symlink stores the target with the platform separator.
+	if want := filepath.FromSlash(destination); got != want {
+		t.Errorf("link points to %q, want %q", got, want)
 	}
 }
 
