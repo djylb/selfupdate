@@ -303,8 +303,8 @@ func TestRecoverDoesNotCountBoots(t *testing.T) {
 	must(t, j.Commit(bg))
 }
 
-// TestRestoreRefusesAmbiguity leaves a file at the trash path of a swapped
-// file, which no update writes there: rollback must stop, not guess.
+// A pending update cannot yet own a trash entry or still have a staged
+// file. Rollback must leave unexpected entries alone.
 func TestRestoreRefusesAmbiguity(t *testing.T) {
 	dir := t.TempDir()
 	a := filepath.Join(dir, "a")
@@ -313,12 +313,15 @@ func TestRestoreRefusesAmbiguity(t *testing.T) {
 	must(t, j.Replace(bg, []Replacement{stage(t, a, "new")}, ReplaceOptions{Pending: true}))
 	st, _, err := j.load()
 	must(t, err)
-	must(t, os.WriteFile(st.Files[0].Trash, []byte("?"), 0o644))
-	if err := j.Rollback(bg); err == nil {
-		t.Fatal("ambiguous rollback went ahead")
-	}
-	if readFile(t, a) != "new" || readFile(t, a+backupSuffix) != "old" {
-		t.Fatal("files touched")
+	for _, path := range []string{st.Files[0].Trash, st.Files[0].Staged} {
+		must(t, os.WriteFile(path, []byte("?"), 0o644))
+		if err := j.Rollback(bg); err == nil {
+			t.Fatalf("ambiguous rollback with %s went ahead", path)
+		}
+		if readFile(t, a) != "new" || readFile(t, a+backupSuffix) != "old" || readFile(t, path) != "?" {
+			t.Fatal("files touched")
+		}
+		must(t, os.Remove(path))
 	}
 }
 
@@ -353,7 +356,7 @@ func TestRollbackFailureInjection(t *testing.T) {
 		renames, steps := 0, 0
 		swapping := true
 		testHookRename = func(from, _ string) error {
-			if swapping && from == set[2].Staged {
+			if swapping && filepath.Base(from) == filepath.Base(set[2].Staged) {
 				swapping = false // c's swap fails: the rollback starts
 				return errInjected
 			}
@@ -398,9 +401,11 @@ func TestRollbackFailureInjection(t *testing.T) {
 		return injected
 	}
 	for n, more := 1, true; more; n++ {
+		more = false
 		t.Run(fmt.Sprint("rename", n), func(t *testing.T) { more = run(t, n, 0) })
 	}
 	for n, more := 1, true; more; n++ {
+		more = false
 		t.Run(fmt.Sprint("crash", n), func(t *testing.T) { more = run(t, 0, n) })
 	}
 }
@@ -421,5 +426,37 @@ func TestPeekCleanup(t *testing.T) {
 	}
 	if out, err := j.Peek(); err != nil || out.Status != StatusIdle {
 		t.Fatalf("peek after: %+v %v", out, err)
+	}
+}
+
+// crashAtStep interrupts run at the nth step. An empty result means
+// that run completed before reaching that step.
+func crashAtStep(t *testing.T, n int, run func() error) (stopped string) {
+	t.Helper()
+	defer func() {
+		testHookStep = nil
+		if r := recover(); r != nil && r != (crash{}) {
+			panic(r)
+		}
+	}()
+	testHookStep = func(name string) {
+		if n--; n == 0 {
+			stopped = name
+			panic(crash{})
+		}
+	}
+	must(t, run())
+	return ""
+}
+
+func TestUntrackedBackup(t *testing.T) {
+	dir := t.TempDir()
+	app := filepath.Join(dir, "app")
+	must(t, os.WriteFile(app, []byte("old"), 0o755))
+	must(t, os.WriteFile(app+backupSuffix, []byte("earlier"), 0o755))
+	j := testJournal(t, app)
+	err := j.Replace(bg, []Replacement{stage(t, app, "new")}, ReplaceOptions{})
+	if !errors.Is(err, os.ErrExist) || j.exists() || readFile(t, app) != "old" || readFile(t, app+backupSuffix) != "earlier" {
+		t.Fatalf("unexpected backup handling: %v, %v", err, listDir(t, dir))
 	}
 }

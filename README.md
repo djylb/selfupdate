@@ -40,11 +40,12 @@ go get github.com/djylb/selfupdate
   progress.
 - **Replacement.** A `Journal` swaps a set of files and directories by
   rename in their own directories, keeps backups, and either commits or
-  rolls back — also after a crash or power loss at any point: the journal
-  names every path up front and is replaced atomically, and recovery can be
-  repeated any number of times. Journal operations are serialized by
-  operating system file locks, which the kernel releases when a process
-  dies, so a crash never leaves a stale lock behind.
+  rolls back. On Unix an existing regular file stays at its path throughout
+  installation and rollback. The journal records every path up front and
+  recovery can be repeated after an interruption. See
+  [Power loss and recovery](#power-loss-and-recovery). Operating system
+  file locks serialize journal operations. The kernel releases the locks
+  when a process dies.
 - **Health-checked commit.** An update starts *pending*. The new version
   confirms itself with `Commit` once it is healthy; a start that does not
   is rolled back by the next one.
@@ -73,7 +74,7 @@ caches may serve anything. The signing key is the only root of trust.
 | Decompression bombs | Per-file, total and entry-count limits. |
 | Remote party forcing an update | `Authorize` hook, channels, rules that need grants. |
 | Broken release | Pending state, health-checked commit, automatic rollback, and a growing wait before that edge is tried again (`RecordOutcome`). |
-| Crash or power loss mid-update | Journal written atomically before any rename, directories synced; the next start finishes or undoes it. |
+| Crash or power loss mid-update | The journal records each swap before it starts. A supervisor can run recovery if the program cannot start. See [Power loss and recovery](#power-loss-and-recovery). |
 | Concurrent updaters | Operating system locks per journal and per shared download; concurrent journal operations wait their turn, a second update gets `ErrBusy`. |
 
 Out of scope: an attacker who can write to the program's directory or holds
@@ -432,13 +433,49 @@ program's behalf, or `Rollback` to undo a pending update. A journal damaged
 from outside is reported as `ErrCorruptJournal` and never guessed at:
 restore from the `*.selfupdate-old` backups by hand and delete it.
 
+## Power loss and recovery
+
+On Unix the journal syncs the staged file after setting its permissions
+and owner, then syncs its directory. It saves the old program under
+`*.selfupdate-old` with a hard link, or a synced copy if linking is
+unavailable. It syncs the directory before renaming the staged file over
+the program and again afterwards. Rollback follows the same sequence,
+saving the new program at the journal's trash path before renaming the
+backup over it. Allow space for a copy if the filesystem lacks hard links.
+An existing backup without a journal stops the update with `fs.ErrExist`.
+Check the backup before moving it out of the way.
+
+The table describes one existing regular file. The journal covers the
+whole set, so several files can show different versions until recovery.
+A new path first appears on installation and disappears on rollback.
+Replacing a directory requires two renames even on Unix. For continuous
+access to the program, replace its file directly and keep its parent
+directory in place.
+
+| Interruption | Unix target | Windows target | Result of calling `Startup` |
+| --- | --- | --- | --- |
+| Before the swap starts | Old | Old | Keep old and discard recorded staging. |
+| Saving old, before installing new | Old, even during a partial copy | Absent after the first rename. Backup holds old and staged holds new. | Restore or keep old. |
+| New installed, journal still applying | New | New | Restore old from backup. |
+| Pending confirmation | New | New | Count a start or roll back to old if the allowance is spent. |
+| Saving new for rollback, before restoring old | New | Absent after the first rename. Trash holds new and backup holds old. | Restore old from backup. |
+| Old restored, journal still restoring | Old | Old | Finish rollback. |
+| Cleaning up | Committed new or restored old | Committed new or restored old | Keep the result and remove leftovers. |
+
+These states assume the filesystem honors atomic renames and persistence
+ordering. A rename interrupted before directory sync can leave either
+adjacent state. Windows provides no directory sync through this API.
+If the path is absent, run `JournalFor(exe).Startup` from a supervisor or
+pre-start hook with the original target path before launching the program.
+
 ## Windows notes
 
 - A running executable cannot be overwritten or deleted, but it can be
-  renamed. The journal renames it aside, moves the new file in, and deletes
-  the old one on commit. When that is not yet possible (the old process is
-  still exiting), the file is kept in the journal and deleted by a later
-  start.
+  renamed. The journal issues the two renames back to back. If the second
+  fails, it tries to put the first file back before waiting to retry. If
+  that also fails, the journal still records the missing path as described
+  above. Commit deletes the old file. If the old process still holds the
+  file open, the journal keeps its path for cleanup on a later start.
 - Other files cannot be renamed while a process has them open: close data
   files, and every file in a directory being replaced, before installing.
 - Renames are retried while a scanner or indexer holds a file open, for
@@ -456,6 +493,9 @@ names in the same filesystem. An updater using a custom filesystem
 requires explicit targets and puts its default state next to the journal.
 A shared download directory is an OS path.
 
+A custom filesystem can provide `Link(from, to string) error` to create
+hard links. Otherwise the journal uses synced copies. Regular file
+replacement needs atomic `Replace` and staged handles that support `Sync`.
 Directory extraction needs a filesystem with `MkdirAll`. To replace an
 entry whose permissions differ from those of the staged entry, supply a
 filesystem with `Chmod` or stage the new entry with matching permissions.

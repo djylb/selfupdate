@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"os"
 	"slices"
 	"sync"
 	"time"
@@ -227,7 +228,7 @@ type journalState struct {
 	Boots    int           `json:"boots"`
 }
 
-// testHookStep, when set by a test, is called after every durable step.
+// testHookStep, when set by a test, is called at journal and filesystem boundaries.
 // testHookRename, when set, is called before every rename of a file and
 // may fail it.
 var (
@@ -317,21 +318,25 @@ type journalFS struct {
 }
 
 func (f journalFS) Replace(from, to string) error {
-	return f.j.retryRename(func() error {
-		if testHookRename != nil {
-			oldPath, newPath := from, to
-			if f.dir != "" {
-				oldPath, newPath = f.j.join(f.dir, from), f.j.join(f.dir, to)
-			}
-			if err := testHookRename(oldPath, newPath); err != nil {
-				return err
-			}
-		}
-		return f.FS.Replace(from, to)
-	})
+	return f.j.retryRename(func() (error, bool) { return f.replaceOnce(from, to), true })
 }
 
-func (j Journal) retryRename(rename func() error) error {
+func (f journalFS) replaceOnce(from, to string) error {
+	if testHookRename != nil {
+		oldPath, newPath := from, to
+		if f.dir != "" {
+			oldPath, newPath = f.j.join(f.dir, from), f.j.join(f.dir, to)
+		}
+		if err := testHookRename(oldPath, newPath); err != nil {
+			return err
+		}
+	}
+	return f.FS.Replace(from, to)
+}
+
+// A single rename may always be retried on a transient error. A pair
+// may only be retried when the original names are back in place.
+func (j Journal) retryRename(rename func() (err error, canRetry bool)) error {
 	budget := j.RenameRetry
 	if budget <= 0 {
 		budget = 10 * time.Second
@@ -340,8 +345,8 @@ func (j Journal) retryRename(rename func() error) error {
 	deadline := clock.Now().Add(budget)
 	retry := backoff.New(backoff.Config{Initial: 10 * time.Millisecond, Max: 500 * time.Millisecond, Factor: 2}, nil)
 	for {
-		err := rename()
-		if !transientRename(err) {
+		err, canRetry := rename()
+		if !canRetry || !transientRename(err) {
 			return err
 		}
 		left := deadline.Sub(clock.Now())
@@ -376,6 +381,7 @@ func (j Journal) move(from, to string) error {
 	if err := f.Replace(from, to); err != nil {
 		return err
 	}
+	step("renamed " + j.base(from))
 	if err := f.SyncDir(j.dir(to)); err != nil {
 		return err
 	}
@@ -387,6 +393,12 @@ func (j Journal) move(from, to string) error {
 // replaced ones as backups. If any step fails, the ones already swapped
 // are restored. With [ReplaceOptions.Pending] the update then awaits
 // [Journal.Commit]; otherwise the backups are removed at once.
+//
+// On Unix each existing regular file stays at its path until a single
+// rename replaces it. Rollback does the same. Directory swaps and native
+// Windows swaps can leave the path absent between two renames. In that
+// case another program can run [Journal.Startup] to restore it.
+// An untracked backup causes an error matching [fs.ErrExist].
 //
 // The staged files are recorded only from this call on; to have staged
 // files cleaned up after a crash before the swap, use [Journal.Stage].
@@ -580,6 +592,9 @@ func (j Journal) removeStaged(files []journalFile) error {
 		if err := j.removeAll(f.Staged); err != nil {
 			return err
 		}
+		if err := j.filesystem().SyncDir(j.dir(f.Staged)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
 	}
 	return nil
 }
@@ -630,7 +645,7 @@ func (j Journal) planFile(target, staged string) (journalFile, error) {
 	if j.dir(staged) != j.dir(target) {
 		return journalFile{}, fmt.Errorf("selfupdate: %s is not staged next to %s", staged, target)
 	}
-	if target == "." || staged == "." {
+	if target == "." || staged == "." || staged == target {
 		return journalFile{}, fs.ErrInvalid
 	}
 	return journalFile{
@@ -660,46 +675,84 @@ func (j Journal) prepare(f *journalFile) error {
 		return fmt.Errorf("selfupdate: staged %s is neither a regular file nor a directory", f.Staged)
 	}
 	fi, err := j.lstat(f.Target)
-	switch {
-	case err == nil:
-		if fi.Mode().Type() != sfi.Mode().Type() {
-			return fmt.Errorf("selfupdate: %s and %s are not of the same kind", f.Target, f.Staged)
-		}
-		f.Existed = true
-		fsys := j.filesystem()
-		if metadata, ok := fsys.(interface {
-			Chmod(name string, mode fs.FileMode) error
-		}); ok {
-			if err = metadata.Chmod(f.Staged, fi.Mode().Perm()); err != nil {
-				return err
-			}
-		} else if sfi.Mode().Perm() != fi.Mode().Perm() {
-			return &fs.PathError{Op: "chmod", Path: f.Staged, Err: errors.ErrUnsupported}
-		}
-		if owner, ok := fsys.(interface {
-			CopyOwner(name string, info fs.FileInfo) error
-		}); ok {
-			return owner.CopyOwner(f.Staged, fi)
-		}
-		return nil
-	case errors.Is(err, fs.ErrNotExist):
-		return nil
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
 	}
-	return err
+	f.Existed = err == nil
+	if f.Existed && (fi.Mode().Type() != sfi.Mode().Type() || os.SameFile(fi, sfi)) {
+		return fmt.Errorf("selfupdate: %s and %s must be distinct entries of the same kind", f.Target, f.Staged)
+	}
+	// Open before changing ownership or permissions, which may take away
+	// our access. Sync after the changes, including for caller-staged files.
+	var file rt.ReadFileHandle
+	if sfi.Mode().IsRegular() {
+		if native, ok := j.filesystem().(interface {
+			openForSync(name string) (*os.File, error)
+		}); ok {
+			file, err = native.openForSync(f.Staged)
+		} else {
+			file, err = j.filesystem().Open(f.Staged)
+		}
+		if err != nil {
+			return err
+		}
+		defer closeQuietly(file)
+	}
+	if f.Existed {
+		if err := j.matchMetadata(f.Staged, sfi, fi); err != nil {
+			return err
+		}
+	}
+	if file != nil {
+		if err := file.Sync(); err != nil {
+			return err
+		}
+		step("synced " + j.base(f.Staged))
+	}
+	return nil
+}
+
+func (j Journal) matchMetadata(name string, current, source fs.FileInfo) error {
+	fsys := j.filesystem()
+	if metadata, ok := fsys.(interface {
+		Chmod(name string, mode fs.FileMode) error
+	}); ok {
+		if err := metadata.Chmod(name, source.Mode().Perm()); err != nil {
+			return err
+		}
+	} else if current.Mode().Perm() != source.Mode().Perm() {
+		return &fs.PathError{Op: "chmod", Path: name, Err: errors.ErrUnsupported}
+	}
+	if owner, ok := fsys.(interface {
+		CopyOwner(name string, info fs.FileInfo) error
+	}); ok {
+		return owner.CopyOwner(name, source)
+	}
+	return nil
 }
 
 // apply records st as applying and swaps its files. The caller holds the
 // lock and has checked that no update is in flight.
 func (j Journal) apply(st *journalState, opts ReplaceOptions) error {
-	for i, f := range st.Files {
-		if slices.ContainsFunc(st.Files[:i], func(o journalFile) bool { return o.Target == f.Target }) {
-			return fmt.Errorf("selfupdate: %s replaced twice", f.Target)
+	paths := make(map[string]bool)
+	for _, f := range st.Files {
+		for _, p := range []string{f.Target, f.Staged, f.Backup, f.Trash} {
+			if paths[p] {
+				return fmt.Errorf("selfupdate: %s used twice", p)
+			}
+			paths[p] = true
 		}
-		// A backup with no journal is stale: an earlier cleanup could not
-		// delete it. Nobody else can own it while the lock is held.
-		if err := j.removeAll(f.Backup); err != nil {
-			return fmt.Errorf("selfupdate: stale backup: %w", err)
+		// idle has finished any recorded cleanup. An untracked backup
+		// may be the only remaining copy of an earlier installation.
+		if err := j.requireAbsent(f.Backup); err != nil {
+			return err
 		}
+		// Recovery relies on the staged name even for files the swap
+		// hasn't reached yet. The journal may live in a different directory.
+		if err := j.filesystem().SyncDir(j.dir(f.Staged)); err != nil {
+			return err
+		}
+		step("prepared " + j.base(f.Staged))
 	}
 	st.Phase = phaseApplying
 	st.describe(opts)
@@ -719,15 +772,11 @@ func (j Journal) apply(st *journalState, opts ReplaceOptions) error {
 	return j.cleanup(st)
 }
 
-// swap moves the target to its backup and the staged file to the target.
-// A running executable may be renamed on every supported system.
 func (j Journal) swap(f journalFile) error {
-	if f.Existed {
-		if err := j.move(f.Target, f.Backup); err != nil {
-			return err
-		}
+	if !f.Existed {
+		return j.move(f.Staged, f.Target)
 	}
-	return j.move(f.Staged, f.Target)
+	return j.replaceExisting(f.Target, f.Backup, f.Staged)
 }
 
 func (j Journal) fileExists(p string) (bool, error) {
@@ -741,10 +790,30 @@ func (j Journal) fileExists(p string) (bool, error) {
 	return false, err
 }
 
+func (j Journal) requireAbsent(name string) error {
+	present, err := j.fileExists(name)
+	if present {
+		return &fs.PathError{Op: "reserve", Path: name, Err: fs.ErrExist}
+	}
+	return err
+}
+
 // restore undoes the swaps recorded in st, in reverse order, and ends the
 // journal. It may be repeated any number of times after an interruption.
 func (j Journal) restore(st *journalState) error {
 	if st.Phase != phaseRestoring {
+		// Trash can first appear during restore. A staged name can
+		// survive an interrupted swap, but never a completed one.
+		for _, f := range st.Files {
+			if err := j.requireAbsent(f.Trash); err != nil {
+				return err
+			}
+			if st.Phase == phasePending {
+				if err := j.requireAbsent(f.Staged); err != nil {
+					return err
+				}
+			}
+		}
 		st.Phase = phaseRestoring
 		if st.Result == "" {
 			st.Result = resultRolledBack
@@ -762,17 +831,8 @@ func (j Journal) restore(st *journalState) error {
 }
 
 // restoreFile brings one target back to its state before the update.
-// Which of the recorded paths exist tells how far the swap and any earlier
-// restore got, so it can be repeated after an interruption:
-//
-//   - a target that existed is moved away exactly while its backup
-//     exists; the new one at the target, if any, first goes to the trash
-//     path;
-//   - without a backup it was never moved (the staged one is still there)
-//     or is restored already (the new one is in the trash); anything else
-//     means the backup was lost, and nothing is touched;
-//   - a target that did not exist was swapped in exactly when the staged
-//     path is gone and the target exists.
+// The staged name survives until installation, the trash name until
+// cleanup after rollback. Neither is ever used as a source of old bytes.
 func (j Journal) restoreFile(f journalFile) error {
 	var have [4]bool
 	for i, p := range []string{f.Backup, f.Target, f.Staged, f.Trash} {
@@ -784,26 +844,32 @@ func (j Journal) restoreFile(f journalFile) error {
 	}
 	backup, target, staged, trash := have[0], have[1], have[2], have[3]
 	switch {
-	case f.Existed && backup:
-		if target {
-			if staged || trash {
-				return fmt.Errorf("selfupdate: cannot tell old from new at %s", f.Target)
-			}
-			if err := j.move(f.Target, f.Trash); err != nil {
-				return err
-			}
+	case !f.Existed:
+		if !staged && target {
+			return j.move(f.Target, f.Trash)
 		}
-		if err := j.move(f.Backup, f.Target); err != nil {
+	case !target && backup:
+		// Interrupted pair of renames, including earlier journals.
+		return j.move(f.Backup, f.Target)
+	case !target || (!backup && !staged && !trash):
+		return fmt.Errorf("selfupdate: cannot restore %s without its backup", f.Target)
+	case staged:
+		// The target is still old. A backup copy may be incomplete.
+		// Leave both names for cleanup so another interruption is safe.
+		return nil
+	case backup && !trash:
+		return j.replaceExisting(f.Target, f.Trash, f.Backup)
+	case backup:
+		// A previous attempt started preserving the new file. Even a
+		// partial trash copy suffices as a marker. Persist its name before
+		// consuming the backup.
+		if err := j.filesystem().SyncDir(j.dir(f.Trash)); err != nil {
 			return err
 		}
-	case f.Existed && !staged && !trash:
-		return fmt.Errorf("selfupdate: backup %s is missing", f.Backup)
-	case !f.Existed && !staged && target:
-		return j.move(f.Target, f.Trash)
+		return j.move(f.Backup, f.Target)
 	}
-	// The staged copy of a target that was never swapped stays until
-	// cleanup: its presence is what tells a later retry so.
-	return nil
+	// A previous rename may have succeeded but failed to sync.
+	return j.filesystem().SyncDir(j.dir(f.Target))
 }
 
 // cleanup marks the update as finished and deletes what it left: backups
@@ -830,6 +896,11 @@ func (j Journal) cleanup(st *journalState) error {
 				left = true
 			} else {
 				step("removed " + j.base(p))
+			}
+		}
+		if f.Target != "" {
+			if err := j.filesystem().SyncDir(j.dir(f.Target)); err != nil {
+				return err
 			}
 		}
 	}

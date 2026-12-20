@@ -318,7 +318,7 @@ func TestCrashInjection(t *testing.T) {
 		for n := 1; ; n++ {
 			dir := t.TempDir()
 			a, b := filepath.Join(dir, "a"), filepath.Join(dir, "b")
-			must(t, os.WriteFile(a, []byte("old"), 0o644))
+			must(t, os.WriteFile(a, []byte("old"), 0o755))
 			// b is new in the update: the old set has only a.
 			j := JournalFor(a)
 			if op == "commit" || op == "rollback" {
@@ -333,6 +333,16 @@ func TestCrashInjection(t *testing.T) {
 			crashed := errors.As(err, &exit) && exit.ExitCode() == crashExit
 			if err != nil && !crashed {
 				t.Fatalf("%s step %d: %v\n%s", op, n, err, out)
+			}
+			if runtime.GOOS != "windows" {
+				// A service manager must be able to launch a before Startup.
+				fi, statErr := os.Lstat(a)
+				if statErr != nil || !fi.Mode().IsRegular() || fi.Mode()&0o111 == 0 {
+					t.Fatalf("%s step %d: no executable at target: %v %v", op, n, fi, statErr)
+				}
+				if got := readFile(t, a); got != "old" && got != "new" {
+					t.Fatalf("%s step %d: incomplete target %q", op, n, got)
+				}
 			}
 			res, err := j.Startup(bg, 1)
 			if err != nil {

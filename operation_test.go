@@ -106,8 +106,8 @@ func TestOperationFailed(t *testing.T) {
 
 	// A failed swap is undone and recorded as failed, not rolled back.
 	b := filepath.Join(dir, "b")
-	testHookRename = func(from, _ string) error {
-		if from == filepath.Join(dir, "b") {
+	testHookRename = func(from, to string) error {
+		if filepath.Base(to) == "b" && filepath.Base(from) != "b"+backupSuffix {
 			return errors.New("injected")
 		}
 		return nil

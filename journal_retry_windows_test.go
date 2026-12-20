@@ -5,6 +5,8 @@ package selfupdate
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"syscall"
 	"testing"
@@ -62,3 +64,39 @@ type testRenameError struct{ cause error }
 
 func (e *testRenameError) Error() string { return e.cause.Error() }
 func (e *testRenameError) Unwrap() error { return e.cause }
+
+// A transient failure of the second rename must not leave the path
+// vacant for the duration of the backoff.
+func TestRetryWithTargetInPlace(t *testing.T) {
+	app, err := filepath.Abs(filepath.Join(t.TempDir(), "app"))
+	must(t, err)
+	must(t, os.WriteFile(app, []byte("old"), 0o755))
+	j := JournalFor(app)
+	r := stage(t, app, "new")
+	clock := timeshim.NewFake(testNow)
+	j.Clock = clock
+	failed := false
+	testHookRename = func(from, _ string) error {
+		if from == r.Staged && !failed {
+			failed = true
+			return errSharingViolation
+		}
+		return nil
+	}
+	t.Cleanup(func() { testHookRename = nil })
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- j.Replace(ctx, []Replacement{r}, ReplaceOptions{}) }()
+	deadline := clock.Now().Add(10 * time.Millisecond)
+	waitErr := clock.WaitDeadline(ctx, deadline)
+	data, readErr := os.ReadFile(app)
+	clock.AdvanceTo(deadline)
+	err = <-done
+	must(t, waitErr)
+	must(t, readErr)
+	must(t, err)
+	if string(data) != "old" || readFile(t, app) != "new" {
+		t.Fatal("target missing or wrong during retry")
+	}
+}

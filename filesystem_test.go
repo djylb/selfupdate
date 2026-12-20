@@ -97,7 +97,8 @@ func TestJournalFilesystem(t *testing.T) {
 	}
 	if !slices.Contains(backend.locked, "app/bin.selfupdate.json.stage.lock") ||
 		!slices.Contains(backend.locked, "app/bin.selfupdate.json.lock") ||
-		!slices.Contains(backend.replaced, [2]string{"app/bin", "app/bin.selfupdate-old"}) ||
+		slices.Contains(backend.replaced, [2]string{target, target + backupSuffix}) ||
+		!slices.Contains(backend.replaced, [2]string{target + backupSuffix, target}) ||
 		!slices.Contains(backend.synced, "app") {
 		t.Fatalf("filesystem operations: locks %v, replacements %v, syncs %v", backend.locked, backend.replaced, backend.synced)
 	}
@@ -171,5 +172,61 @@ func TestOSFilesystemRenameNoReplace(t *testing.T) {
 	}
 	if _, err := os.Stat(a); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("source remains: %v", err)
+	}
+}
+
+// Crash discards unsynced file contents and directory entries. Keep the
+// journal outside the installation directory so syncing one cannot mask
+// a missing sync of the other.
+func TestJournalPowerLoss(t *testing.T) {
+	for _, op := range []string{"replace", "rollback"} {
+		t.Run(op, func(t *testing.T) {
+			for n := 1; ; n++ {
+				f := new(rt.MemoryFS)
+				must(t, f.MkdirAll("bin", 0o755))
+				must(t, f.SyncDir("."))
+				j := Journal{FS: f, Path: "journal"}
+				const target = "bin/app"
+				must(t, f.WriteFile(target, []byte("old"), 0o755))
+				s, err := j.Stage(t.Context(), ReplaceOptions{Pending: true}, target)
+				must(t, err)
+				staged, err := f.Create(s.Paths()[0], 0o755)
+				must(t, err)
+				_, err = io.WriteString(staged, "new")
+				must(t, err)
+				must(t, staged.Close()) // leave syncing to Replace
+				run := func() error { return s.Replace(t.Context()) }
+				if op == "rollback" {
+					must(t, run())
+					run = func() error { return j.Rollback(t.Context()) }
+				}
+				stopped := crashAtStep(t, n, run)
+				f.Crash()
+				data, err := f.ReadFile(target)
+				if err != nil || string(data) != "old" && string(data) != "new" {
+					t.Fatalf("after %d (%s): %q, %v", n, stopped, data, err)
+				}
+				out, err := j.Startup(t.Context(), 1)
+				must(t, err)
+				want := "old"
+				if out.Status == StatusPending {
+					want = "new"
+					must(t, j.Commit(t.Context()))
+				}
+				f.Crash()
+				data, err = f.ReadFile(target)
+				if err != nil || string(data) != want {
+					t.Fatalf("recovery at %d (%s): %q, %v, want %q", n, stopped, data, err, want)
+				}
+				names, err := f.Glob("bin/*")
+				must(t, err)
+				if j.exists() || !slices.Equal(names, []string{target}) {
+					t.Fatalf("leftovers at %d (%s): %v", n, stopped, names)
+				}
+				if stopped == "" {
+					break
+				}
+			}
+		})
 	}
 }

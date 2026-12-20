@@ -41,6 +41,12 @@
 //	case selfupdate.StatusIdle, selfupdate.StatusInProgress, selfupdate.StatusCleanup:
 //	}
 //
+// On Unix each existing regular file remains available at its path
+// throughout replacement and rollback. On Windows a power loss between
+// two renames can leave the program path vacant. A supervisor can call
+// [Journal.Startup] with the original [JournalFor] path before launch.
+// Directory replacements also require two renames on Unix.
+//
 // Everything fails closed: unsigned or tampered manifests, artifacts
 // without digests, older releases and expired manifests are rejected
 // unless the caller opts in explicitly.

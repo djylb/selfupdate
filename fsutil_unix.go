@@ -9,6 +9,8 @@ import (
 	"syscall"
 )
 
+func (osFilesystem) Link(from, to string) error { return os.Link(from, to) }
+
 // transientRenameErrors is empty: renames here fail for good or not at all.
 var transientRenameErrors []error
 
