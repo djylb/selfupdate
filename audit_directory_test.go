@@ -24,18 +24,18 @@ func TestAuditCallerStagedDirectorySurvivesPowerLoss(t *testing.T) {
 			must(t, f.SyncDir("assets"))
 			must(t, f.WriteFile("assets/sub/entry", []byte("old"), 0o644))
 			j := Journal{FS: f, Path: "meta/journal"}
-			path := "assets.next"
+			stagedPath := "assets.next"
 			var s *Staged
 			if staged {
 				var err error
 				s, err = j.Stage(t.Context(), ReplaceOptions{}, "assets")
 				must(t, err)
 				defer func() { must(t, s.Abort(t.Context(), "test ended")) }()
-				path = s.Paths()[0]
+				stagedPath = s.Paths()[0]
 			}
-			must(t, f.MkdirAll(path+"/sub", 0o755))
+			must(t, f.MkdirAll(stagedPath+"/sub", 0o755))
 			for rel, data := range map[string]string{"entry": "new-root", "sub/entry": "new-nested"} {
-				file, err := f.Create(path+"/"+rel, 0o644)
+				file, err := f.Create(stagedPath+"/"+rel, 0o644)
 				must(t, err)
 				_, err = io.WriteString(file, data)
 				must(t, err)
@@ -44,7 +44,7 @@ func TestAuditCallerStagedDirectorySurvivesPowerLoss(t *testing.T) {
 			if staged {
 				must(t, s.Replace(t.Context()))
 			} else {
-				must(t, j.Replace(t.Context(), []Replacement{{Target: "assets", Staged: path}}, ReplaceOptions{}))
+				must(t, j.Replace(t.Context(), []Replacement{{Target: "assets", Staged: stagedPath}}, ReplaceOptions{}))
 			}
 			f.Crash()
 			_, err := j.Recover(t.Context())
