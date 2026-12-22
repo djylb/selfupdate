@@ -27,7 +27,7 @@ func (q *Query) platform() Platform {
 // ResolverConfig supplies the ordered sources and policy for a Resolver.
 type ResolverConfig struct {
 	// State persists the highest serial and recovery across restarts.
-	// Nil keeps them in memory for the lifetime of the resolver.
+	// Nil remembers serials in memory for this resolver and disables Rotate.
 	State State
 	// Mirror binds artifact mirrors from the winning signed manifest.
 	Mirror    MirrorFunc
@@ -36,17 +36,28 @@ type ResolverConfig struct {
 	Sources   []Source
 	Trust     Trust
 	MinSerial uint64
+	// SourceGrace bounds the wait for other sources after a valid answer.
+	// Zero means two seconds. A negative duration waits for all sources.
+	SourceGrace time.Duration
+	// SequentialSources queries in order and stops at the first verified,
+	// current manifest, even if it requires a newer client.
+	SequentialSources bool
 }
 
 // Resolver verifies signed manifests and resolves their artifacts. A Resolver
 // can be used concurrently when its sources and clock support concurrent use.
 type Resolver struct {
 	config              ResolverConfig
+	state               State
 	insecureAcceptStale bool
 }
 
 // ErrInvalid reports invalid resolver configuration.
 var ErrInvalid = errors.New("selfupdate: invalid configuration")
+
+// ErrClientTooOld indicates that a verified manifest raised the serial
+// floor but requires capabilities the client lacks.
+var ErrClientTooOld = errors.New("selfupdate: a newer client is required")
 
 // ErrNoUpgrade means the upgrade policy offers no next release.
 var ErrNoUpgrade = errors.New("selfupdate: no upgrade available")
@@ -56,8 +67,9 @@ func NewResolver(c ResolverConfig) (*Resolver, error) {
 	if c.Product == "" || len(c.Sources) == 0 || slices.Contains(c.Sources, nil) {
 		return nil, fmt.Errorf("%w: resolver requires a product and sources", ErrInvalid)
 	}
-	if c.State == nil {
-		c.State = &resolverState{}
+	st := c.State
+	if st == nil {
+		st = &resolverState{}
 	}
 	if c.Trust.RecoveryKey != nil {
 		if err := c.Trust.checkRecovery(); err != nil {
@@ -70,7 +82,7 @@ func NewResolver(c ResolverConfig) (*Resolver, error) {
 	for i := range c.Trust.Keys {
 		c.Trust.Keys[i].Public = slices.Clone(c.Trust.Keys[i].Public)
 	}
-	return &Resolver{config: c}, nil
+	return &Resolver{config: c, state: st}, nil
 }
 
 // ResolveReason classifies a release resolution failure.
@@ -236,25 +248,62 @@ func (s *resolverState) Update(_ context.Context, fn func(*StateData) error) err
 }
 
 type fetchResult struct {
-	err  error
-	data []byte
+	err   error
+	data  []byte
+	index int
 }
 
-// Fetches overlap, but all workers have returned before verification,
-// state changes or any policy callback. Source order breaks identical ties.
-func fetchManifests(ctx context.Context, sources []Source) []fetchResult {
-	results := make([]fetchResult, len(sources))
-	var wg sync.WaitGroup
+// The caller verifies responses as they arrive. Joining the workers on
+// every exit also keeps callbacks and state writes outside their lifetime.
+func (r *Resolver) fetchManifests(ctx context.Context, consider func(fetchResult) bool) {
+	sources := r.config.Sources
+	if r.config.SequentialSources || len(sources) == 1 {
+		for i, src := range sources {
+			if ctx.Err() != nil {
+				return
+			}
+			data, err := src.Fetch(ctx)
+			if consider(fetchResult{data: data, err: err, index: i}) {
+				return
+			}
+		}
+		return
+	}
+	child, cancel := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	defer cancel()
+	results := make(chan fetchResult, len(sources))
 	for i, src := range sources {
-		fetchOne := func() { results[i].data, results[i].err = src.Fetch(ctx) }
-		if len(sources) == 1 {
-			fetchOne()
-		} else {
-			wg.Go(fetchOne)
+		workers.Go(func() {
+			data, err := src.Fetch(child)
+			results <- fetchResult{data: data, err: err, index: i}
+		})
+	}
+	grace := r.config.SourceGrace
+	if grace == 0 {
+		grace = 2 * time.Second
+	}
+	var timer *timeshim.ChanTimer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	var deadline <-chan time.Time
+	for remaining := len(sources); remaining > 0; remaining-- {
+		select {
+		case <-ctx.Done():
+			return
+		case <-deadline:
+			return
+		case result := <-results:
+			if consider(result) && remaining > 1 && deadline == nil && grace > 0 {
+				timer = timeshim.NewTimer(timeshim.Or(r.config.Clock), grace)
+				deadline = timer.C
+			}
 		}
 	}
-	wg.Wait()
-	return results
 }
 
 func (r *Resolver) now() time.Time { return timeshim.Or(r.config.Clock).Now() }
@@ -263,11 +312,7 @@ func (r *Resolver) open(ctx context.Context, caps []string, accept func(*Opened)
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
 	}
-	results := fetchManifests(ctx, r.config.Sources)
-	if err := ctx.Err(); err != nil {
-		return nil, 0, err
-	}
-	d, err := r.config.State.Load(ctx)
+	d, err := r.state.Load(ctx)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -275,36 +320,39 @@ func (r *Resolver) open(ctx context.Context, caps []string, accept func(*Opened)
 	if err != nil {
 		return nil, 0, err
 	}
-	now := r.now()
 	var best *Opened
 	primary := 0
 	conflict := false
-	var errs []error
 	reason := ReasonUnreachable
 	var source string
-	capabilities := toSet(caps, LibraryCapabilities())
-	for i, result := range results {
+	errs := make([]error, len(r.config.Sources))
+	r.fetchManifests(ctx, func(result fetchResult) bool {
+		i := result.index
 		if result.err != nil {
-			errs = append(errs, fmt.Errorf("source %d: %w", i+1, result.err))
-			continue
+			errs[i] = fmt.Errorf("source %d: %w", i+1, result.err)
+			return false
 		}
-		opened, openErr := OpenManifest(result.data, trust, now)
+		opened, openErr := OpenManifest(result.data, trust, r.now())
 		if openErr == nil {
-			openErr = r.checkManifest(opened.Manifest, capabilities)
+			openErr = r.checkManifest(opened, &d)
 		}
 		if openErr != nil {
 			reason = ReasonBadSignature
 			source = fmt.Sprintf("source %d", i+1)
-			errs = append(errs, fmt.Errorf("%s: %w", source, openErr))
-			continue
+			errs[i] = fmt.Errorf("%s: %w", source, openErr)
+			return false
 		}
 		switch {
 		case best == nil || opened.Manifest.Serial > best.Manifest.Serial:
 			best, primary, conflict = opened, i, false
-		case opened.Manifest.Serial == best.Manifest.Serial && opened.Hash != best.Hash:
-			conflict = true
+		case opened.Manifest.Serial == best.Manifest.Serial:
+			conflict = conflict || opened.Hash != best.Hash
+			if i < primary {
+				best, primary = opened, i
+			}
 		}
-	}
+		return true
+	})
 	if err = ctx.Err(); err != nil {
 		return nil, 0, err
 	}
@@ -314,39 +362,40 @@ func (r *Resolver) open(ctx context.Context, caps []string, accept func(*Opened)
 	if conflict {
 		return nil, 0, fmt.Errorf("%w: conflicting payloads for serial %d", ErrStaleManifest, best.Manifest.Serial)
 	}
-	if accept != nil {
+	if !trust.InsecureAcceptExpired && !r.now().Before(best.Manifest.Expires) {
+		return nil, 0, ErrExpiredManifest
+	}
+	// A verified but unsupported manifest is evidence of a newer serial.
+	// Do not use its release rules or invoke policy hooks.
+	capabilities := toSet(caps, LibraryCapabilities())
+	missing := slices.IndexFunc(best.Manifest.Requires, func(c string) bool { return !capabilities[c] })
+	if missing < 0 && accept != nil {
 		err = accept(best)
-	} else if len(best.KeyIDs) > 0 {
-		err = r.config.State.Update(ctx, func(state *StateData) error {
-			return state.accept(best)
-		})
+	} else if len(best.KeyIDs) > 0 && !r.insecureAcceptStale {
+		err = r.state.Update(ctx, func(state *StateData) error { return state.accept(best, r.config.Trust) })
 	}
 	if err != nil {
 		return nil, 0, err
 	}
+	if missing >= 0 {
+		return nil, 0, fmt.Errorf("%w: %w: %s", ErrClientTooOld, ErrUnsupportedManifest, best.Manifest.Requires[missing])
+	}
 	return best, primary, nil
 }
 
-func (d *StateData) accept(o *Opened) error {
-	if d.generation() > o.Manifest.Generation {
-		return ErrStaleManifest
-	}
-	return d.Advance(o.Manifest.Serial, o.Hash)
-}
-
-func (r *Resolver) checkManifest(m *Manifest, caps map[string]bool) error {
+func (r *Resolver) checkManifest(o *Opened, state *StateData) error {
+	m := o.Manifest
 	if m.Product != r.config.Product {
 		return fmt.Errorf("%w: %q", ErrWrongProduct, m.Product)
 	}
 	if m.Generation == r.config.Trust.Generation && m.Serial < r.config.MinSerial {
 		return fmt.Errorf("%w: serial %d, below %d", ErrStaleManifest, m.Serial, r.config.MinSerial)
 	}
-	for _, c := range m.Requires {
-		if !caps[c] {
-			return fmt.Errorf("%w: %s", ErrUnsupportedManifest, c)
-		}
+	if r.insecureAcceptStale || len(o.KeyIDs) == 0 {
+		return nil
 	}
-	return nil
+	probe := *state
+	return probe.accept(o, r.config.Trust)
 }
 
 func (r *Resolver) resolution(opened *Opened, primary int, rel *Release, a *Artifact) *Resolution {
@@ -393,9 +442,17 @@ type VerifiedPackage struct {
 }
 
 // DownloadPackage returns the signed attributes together with the verified
-// file. Changes to the public resolution fields cannot affect either.
+// file. With Unpacked pins it creates dst exclusively and returns the
+// verified gzip output. Otherwise dst holds the resumable transfer.
+// Changes to the public resolution fields cannot affect either.
 func (r *Resolution) DownloadPackage(ctx context.Context, dst string, opts DownloadOptions) (*VerifiedPackage, error) {
-	f, err := r.Download(ctx, dst, opts)
+	var f *os.File
+	var err error
+	if r.artifact.Unpacked == nil {
+		f, err = r.Download(ctx, dst, opts)
+	} else {
+		f, err = r.unpack(ctx, dst, opts)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -407,11 +464,11 @@ func (r *Resolution) fresh(ctx context.Context) error {
 	if !c.Trust.InsecureAcceptExpired && !r.resolver.now().Before(r.expires) {
 		return ErrExpiredManifest
 	}
-	d, err := c.State.Load(ctx)
+	d, err := r.resolver.state.Load(ctx)
 	if err != nil {
 		return err
 	}
-	if d.generation() > r.generation || (!r.resolver.insecureAcceptStale && !c.Trust.InsecureSkipSignature && d.Serial > r.serial) {
+	if d.generation() > r.generation || (!r.resolver.insecureAcceptStale && !c.Trust.InsecureSkipSignature && d.generation() == r.generation && d.Serial > r.serial) {
 		return ErrStaleManifest
 	}
 	return nil
@@ -485,8 +542,12 @@ func verifyPublishedArtifact(ctx context.Context, src Source, a *Artifact) error
 	if start != 0 {
 		return fmt.Errorf("%w: artifact starts at %d", ErrDigestMismatch, start)
 	}
+	return verifyStream(ctx, data, io.Discard, a)
+}
+
+func verifyStream(ctx context.Context, data io.Reader, dst io.Writer, a *Artifact) error {
 	h := newHasher(*a)
-	n, err := io.Copy(h, io.LimitReader(data, a.Size))
+	n, err := io.Copy(io.MultiWriter(dst, h), downloadInput(ctx, data, a.Size))
 	if err != nil {
 		return err
 	}

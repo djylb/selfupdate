@@ -4,6 +4,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -93,4 +97,99 @@ func TestPackageMatrix(t *testing.T) {
 	}
 	_, err := OpenManifest(mustSign(t, m, k), k.trust(), testNow)
 	must(t, err)
+}
+
+type mirrorTransport func(*http.Request) (*http.Response, error)
+
+func (f mirrorTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestRepositoryMirror(t *testing.T) {
+	key := newTestKey(t)
+	m := packageManifest()
+	a := &m.Releases[0].Artifacts[0]
+	a.URL = "https://origin.invalid/releases/client%20file.apk?ignored=1#fragment"
+	want := "https://cache.invalid/files/owner/files@" + a.Mirror["cache"].Commit + "/client%20file.apk"
+	client := &http.Client{Transport: mirrorTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() != want || req.Header.Get("Range") != "bytes=3-" {
+			t.Fatalf("mirror request %s, headers %v", req.URL, req.Header)
+		}
+		return &http.Response{Request: req, StatusCode: http.StatusPartialContent, Header: http.Header{"Content-Range": {"bytes 3-6/7"}}, Body: io.NopCloser(strings.NewReader("kage"))}, nil
+	})}
+	bind := RepositoryMirror("cache", "https://cache.invalid/files/", client)
+	src := memSource{doc: mustSign(t, m, key), data: map[string][]byte{a.URL: []byte("pac")}}
+	r, err := NewResolver(ResolverConfig{Product: m.Product, Trust: key.trust(), Sources: []Source{src}, Mirror: bind, Clock: testClock()})
+	must(t, err)
+	ctx := t.Context()
+	result, err := r.Exact(ctx, "2.0.0", Platform{OS: a.OS, Arch: a.Arch, Kind: a.Kind}, "")
+	must(t, err)
+	if len(result.URLs) != 1 || result.URLs[0] != want {
+		t.Fatalf("mirror URLs %v", result.URLs)
+	}
+	f, err := result.Download(ctx, filepath.Join(t.TempDir(), "file"), DownloadOptions{})
+	must(t, err)
+	must(t, f.Close())
+}
+
+func TestDownloadUnpacked(t *testing.T) {
+	key := newTestKey(t)
+	m := packageManifest()
+	a := &m.Releases[0].Artifacts[0]
+	raw := []byte("package")
+	compressed := gzipOf(t, raw)
+	transfer := artifactFor(a.Name, "client.apk.gz", FormatGzip, compressed)
+	pin := FilePin{Size: a.Size, SHA256: a.SHA256}
+	a.URL, a.Format, a.Size, a.SHA256, a.SHA512 = transfer.URL, transfer.Format, transfer.Size, transfer.SHA256, ""
+	clock := testClock()
+	dir := t.TempDir()
+	ctx := t.Context()
+	dst := filepath.Join(dir, "installed")
+	cache := filepath.Join(dir, "compressed")
+	opts := DownloadOptions{CompressedPath: cache, MaxUnpackedSize: pin.Size}
+	resolvePackage := func() *Resolution {
+		t.Helper()
+		src := memSource{doc: mustSign(t, m, key), data: map[string][]byte{a.URL: compressed}}
+		r, err := NewResolver(ResolverConfig{Product: m.Product, Trust: key.trust(), Sources: []Source{src}, Clock: clock})
+		must(t, err)
+		res, err := r.Exact(ctx, "2.0.0", Platform{OS: a.OS, Arch: a.Arch, Kind: a.Kind}, "")
+		must(t, err)
+		return res
+	}
+	original, err := resolvePackage().DownloadPackage(ctx, cache, opts)
+	must(t, err)
+	must(t, original.File.Close())
+	if readFile(t, cache) != string(compressed) {
+		t.Fatal("gzip without unpacked pins was decoded")
+	}
+	for _, bad := range []FilePin{{Size: pin.Size}, {SHA256: pin.SHA256}} {
+		a.Unpacked = &bad
+		if _, err = SignManifest(m, key.priv); !errors.Is(err, ErrMalformedManifest) {
+			t.Fatalf("incomplete pins: %v", err)
+		}
+	}
+	for _, bad := range []FilePin{{Size: pin.Size, SHA256: zero64}, {Size: pin.Size - 1, SHA256: pin.SHA256}} {
+		a.Unpacked = &bad
+		if _, err = resolvePackage().DownloadPackage(ctx, dst, opts); !errors.Is(err, ErrDigestMismatch) {
+			t.Fatalf("unpacked mismatch: %v", err)
+		}
+		if _, err = os.Stat(dst); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("left invalid package: %v", err)
+		}
+	}
+	a.Unpacked = &pin
+	res := resolvePackage()
+	res.Artifact.Unpacked.Size = 1
+	if _, err = res.DownloadPackage(ctx, dst, DownloadOptions{MaxUnpackedSize: 1}); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("limit: %v", err)
+	}
+	verified, err := res.DownloadPackage(ctx, dst, opts)
+	must(t, err)
+	got, err := io.ReadAll(verified.File)
+	must(t, err)
+	must(t, verified.File.Close())
+	if !bytes.Equal(got, raw) || verified.Attrs != a.Attrs {
+		t.Fatalf("unpacked package %q, %+v", got, verified.Attrs)
+	}
+	if _, err = res.DownloadPackage(ctx, dst, DownloadOptions{}); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("overwrote existing destination: %v", err)
+	}
 }

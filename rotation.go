@@ -64,70 +64,94 @@ func SignRotation(k KeyRotation, cold ed25519.PrivateKey) ([]byte, error) {
 
 func (d *StateData) generation() uint64 {
 	if d.Rotation == nil {
-		return 0
+		return d.SerialGeneration
 	}
-	return d.Rotation.Generation
+	return max(d.SerialGeneration, d.Rotation.Generation)
+}
+
+func (k *KeyRotation) matches(product string, t Trust) bool {
+	return k.Product == product && t.checkRecovery() == nil && k.RecoveryID == KeyID(t.RecoveryKey) && k.ReleaseKey == FormatPublicKey(t.Keys[0].Public)
 }
 
 // EffectiveTrust returns the policy for this state, including revocations.
 // Use it before OpenManifest when verifying documents outside Resolver.
 func (d *StateData) EffectiveTrust(product string, t Trust) (Trust, error) {
 	k := d.Rotation
-	if k == nil {
+	if k == nil || k.Generation <= t.Generation {
 		return t, nil
 	}
 	if err := t.checkRecovery(); err != nil {
 		return Trust{}, err
 	}
-	if k.Product != product || k.RecoveryID != KeyID(t.RecoveryKey) || k.Generation < t.Generation {
+	if k.Product != product || k.RecoveryID != KeyID(t.RecoveryKey) {
 		return Trust{}, ErrBadTrust
 	}
 	pub, err := k.public()
 	if err != nil {
 		return Trust{}, err
 	}
-	if k.Generation == t.Generation {
-		if !pub.Equal(t.Keys[0].Public) {
-			return Trust{}, ErrBadTrust
-		}
-		return t, nil
-	}
 	t.Keys = []TrustedKey{{Public: pub}}
 	t.Generation = k.Generation
 	return t, t.checkRecovery()
 }
 
+// DecodeRotation strictly decodes publisher input for SignRotation.
+// Clients ignore unknown signed fields after verifying the envelope.
+func DecodeRotation(payload []byte) (KeyRotation, error) {
+	return decodeRotation(payload, true)
+}
+
+func decodeRotation(payload []byte, strict bool) (KeyRotation, error) {
+	if err := checkDuplicateKeys(payload); err != nil {
+		return KeyRotation{}, fmt.Errorf("%w: %w", ErrMalformedManifest, err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(payload))
+	if strict {
+		dec.DisallowUnknownFields()
+	}
+	var k KeyRotation
+	if err := dec.Decode(&k); err != nil {
+		return KeyRotation{}, fmt.Errorf("%w: %w", ErrMalformedManifest, err)
+	}
+	if err := atEOF(dec); err != nil {
+		return KeyRotation{}, err
+	}
+	return k, nil
+}
+
 // Rotate accepts a cold-signed statement and atomically revokes the old
-// release key. Deliver the statement separately from ordinary manifests.
+// release key. Set ResolverConfig.State to a persistent store first.
+// Deliver the statement separately from ordinary manifests.
 func (r *Resolver) Rotate(ctx context.Context, data []byte) error {
 	c := &r.config
+	if c.State == nil {
+		return ErrBadTrust
+	}
 	if err := c.Trust.checkRecovery(); err != nil {
 		return err
 	}
 	var env envelope
+	if err := checkDuplicateKeys(data); err != nil {
+		return fmt.Errorf("%w: %w", ErrMalformedManifest, err)
+	}
 	if err := json.Unmarshal(data, &env); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrMalformedManifest, err)
+	}
+	if len(env.Payload) == 0 {
+		return ErrMalformedManifest
 	}
 	now := r.now()
 	cold := Trust{Keys: []TrustedKey{{Public: c.Trust.RecoveryKey}}}
 	if _, err := cold.verify(rotationContext, env.Payload, env.Signatures, now); err != nil {
 		return err
 	}
-	if err := checkDuplicateKeys(env.Payload); err != nil {
-		return err
-	}
-	var k KeyRotation
-	dec := json.NewDecoder(bytes.NewReader(env.Payload))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&k); err != nil {
-		return err
-	}
-	if err := atEOF(dec); err != nil {
+	k, err := decodeRotation(env.Payload, false)
+	if err != nil {
 		return err
 	}
 	pub, err := k.public()
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrMalformedManifest, err)
 	}
 	if k.Product != c.Product {
 		return ErrWrongProduct
@@ -143,13 +167,13 @@ func (r *Resolver) Rotate(ctx context.Context, data []byte) error {
 		if err != nil {
 			return err
 		}
-		if k.Generation <= current.Generation {
+		if k.Generation <= max(current.Generation, d.generation()) {
 			return ErrStaleManifest
 		}
 		if pub.Equal(current.Keys[0].Public) {
 			return ErrBadTrust
 		}
-		d.Rotation, d.Serial, d.Hash = &k, 0, ""
+		d.Rotation, d.SerialGeneration, d.Serial, d.Hash = &k, k.Generation, 0, ""
 		return nil
 	})
 }

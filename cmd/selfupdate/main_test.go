@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -274,5 +276,43 @@ func TestKeygenLeavesNothing(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
 		t.Errorf("left %v", entries)
+	}
+}
+
+func TestRotateCommand(t *testing.T) {
+	_, cold, err := selfupdate.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, _, err := selfupdate.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := filepath.Join(t.TempDir(), "recovery")
+	if err = os.WriteFile(key, []byte(selfupdate.FormatPrivateKey(cold)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	input := `{"product":"app","generation":2,"release_key":"` + selfupdate.FormatPublicKey(next) + `"}`
+	now := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	var out bytes.Buffer
+	args := []string{"-key", key}
+	if err = rotateAt(args, strings.NewReader(input), &out, now); err != nil {
+		t.Fatal(err)
+	}
+	var env struct {
+		Payload []byte `json:"payload"`
+	}
+	if err = json.Unmarshal(out.Bytes(), &env); err != nil {
+		t.Fatal(err)
+	}
+	k, err := selfupdate.DecodeRotation(env.Payload)
+	if err != nil || !k.Expires.Equal(now.Add(24*time.Hour)) || k.RecoveryID == "" || k.Generation != 2 {
+		t.Fatalf("rotation %+v: %v", k, err)
+	}
+	if err = rotateAt([]string{"-key", key, "-expires", "0"}, strings.NewReader(input), &out, now); err == nil {
+		t.Fatal("no expiry")
+	}
+	if err = rotateAt(args, strings.NewReader(strings.Replace(input, "generation", "generaton", 1)), &out, now); !errors.Is(err, selfupdate.ErrMalformedManifest) {
+		t.Fatalf("unknown field: %v", err)
 	}
 }

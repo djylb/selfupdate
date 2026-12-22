@@ -160,20 +160,46 @@ Give `ResolverConfig.State` a separate `FileState` path per product to keep
 replay protection and revocations across restarts. The default state lives
 only as long as the resolver. `Updater` uses persistent state by default.
 Keep that file protected and back it up. A missing file starts from the
-compiled trust policy. A damaged file stops the check.
+compiled trust policy and `MinSerial`. A damaged file stops the check with
+`ErrCorruptState`. Restore a known good backup whenever possible. Only
+after explicit confirmation, call `ResetCorruptState(ctx, state)` or
+`u.ResetCorruptState(ctx)`. The file store rechecks the file under its
+lock and refuses to reset a healthy or missing file. Resetting discards
+the saved key rotation, highest serial, rollout identity, failures and
+pending handoffs. The next check starts from the build's trust policy
+and `MinSerial`. This can make a revoked key or old manifest acceptable
+again. Use a current build and reapply any missing rotation before checking.
 
-All `Source.Fetch` calls finish before selection. Set deadlines on the
-transports and honor context cancellation in custom sources. A source can
-use an existing session. Return the signed envelope bytes from `Fetch` and
-serve the requested artifact from `Open`, reporting the actual starting
-offset. An unavailable source, a bad signature, a wrong product or an
-expired document cannot win. The greatest eligible serial wins. Identical
-ties use configuration order. Different payloads at that serial fail with
-`ErrStaleManifest`. A repeated serial must also match the saved hash.
-The winner advances state even if it contains no suitable release.
-When the updater cannot save the serial it reports a warning and
-withholds the candidate.
-`OnManifest` runs once for the winner.
+**Privacy.** Each check contacts every configured source concurrently by
+default. Each operator can observe the request, even when a local source
+has the update. Set `SequentialSources: true` on `ResolverConfig` or
+`Updater` to try sources in order and stop at the first verified, current
+manifest. This can miss a newer serial on a later source. A download may
+still contact other sources and mirrors if the first transfer fails.
+Configure only the sources you are willing to contact.
+
+In concurrent mode the first verified, current manifest starts a grace
+period. `SourceGrace` on either configuration defaults to two seconds
+when zero. Positive values set the duration and negative values wait for
+all sources. At the deadline the resolver cancels remaining requests and
+joins the workers. Set an overall context deadline for the wait before
+the first answer. Custom implementations must honor cancellation and
+bound blocking I/O. To use an existing session, return the signed
+envelope from `Source.Fetch` and serve bytes from `Source.Open`, reporting
+the actual starting offset.
+
+Invalid signatures, expired manifests and other products cannot win.
+The highest eligible serial received wins. Identical ties use configuration
+order. Different payloads at that serial fail with `ErrStaleManifest`.
+A repeated serial must also match the saved hash. The resolver records
+the serial and hash even if the manifest contains no suitable release.
+If it requires a capability the client lacks, the check returns
+`ErrClientTooOld` (also matching `ErrUnsupportedManifest`). Tell the user
+a newer client is needed. The unsupported manifest never reaches
+`OnManifest` or release selection, and the saved serial prevents a
+fallback to older content. For usable manifests `OnManifest` runs once
+for the winner. If the updater cannot save the serial, it reports a
+warning and withholds the candidate.
 
 The winning source gets the first download attempt, followed by the
 remaining sources in configuration order and then signed mirrors.
@@ -192,11 +218,7 @@ returned file open through the platform checks.
 r, err := selfupdate.NewResolver(selfupdate.ResolverConfig{
     Product: "app", Sources: sources, Trust: trust,
     State: selfupdate.FileState(statePath),
-    Mirror: func(src selfupdate.MirrorSource, ref selfupdate.MirrorRef) selfupdate.Source {
-        if src.ID != "cache" { return nil }
-        return &selfupdate.HTTPSource{Client: client,
-            Base: baseURL + "/" + src.Repository + "@" + ref.Commit + "/"}
-    },
+    Mirror: selfupdate.RepositoryMirror("cache", baseURL, client),
 })
 if err != nil { return err }
 res, err := r.Upgrade(ctx, selfupdate.Query{
@@ -214,12 +236,14 @@ defer pkg.File.Close()
 return checkPlatformIdentity(pkg.File, pkg.Attrs)
 ```
 
-Here `baseURL` is a caller-approved mirror base and the artifact URL is
-a relative file name. For absolute URLs or another layout, implement
-`Source.Open` to map the artifact to the bound repository and revision.
-Only the signed manifest can supply locations to `Mirror`. Omit the
-callback to use configured sources alone. Only referenced mirrors are
-tried. A later manifest can change the repository and commit.
+`RepositoryMirror` uses the caller-approved HTTP base and requests
+`base/repository@commit/filename`. It uses the final path component even
+when the signed artifact URL is absolute. The original host, directory,
+query and fragment are discarded on the mirror attempt. The original URL
+remains available to the ordinary sources. The signed `mirror` map must
+reference the configured ID. For another layout, supply your own `MirrorFunc`.
+Omit it to use configured sources alone. A later signed manifest can change
+the repository and commit.
 
 Format 1 accepts these additional fields. This excerpt shows the
 publisher input for a package. Supply the actual file size and both
@@ -248,7 +272,17 @@ SHA-256 values before signing.
   Use `artifact -package apk -format raw -attrs '<JSON object>'` or write
   the fields directly. `package` accepts lowercase names such as `msi`,
   `pkg`, `deb`, `rpm` and `apk`. Packages use `raw` or `gz` and require a
-  positive size and SHA-256. For `gz` the pins cover the compressed file.
+  positive size and SHA-256. For `gz` the outer pins cover the compressed file.
+  To receive the original package, also set
+  `"unpacked": {"size": 4321, "sha256": "<original file digest>"}`.
+  `DownloadPackage` first verifies the compressed bytes, then streams gzip
+  output to a new caller-chosen file and checks the exact length and SHA-256.
+  Use an unused destination path. Failed extraction removes its output.
+  `DownloadOptions.MaxUnpackedSize` defaults to 1 GiB, negative values are
+  invalid, and the signed output size is always enforced. Set `CompressedPath`
+  to a separate scratch file to resume across calls. Otherwise the compressed
+  cache is temporary. Without `unpacked`, the method returns the original
+  download unchanged. `Resolution.Download` always returns the transfer bytes.
 - For APK supply the application ID, positive version code and certificate
   SHA-256. For MSI supply `signer_subject` and `certificate_sha256`.
   For PKG supply `team_id`. Digests use lowercase hex. The caller checks
@@ -285,8 +319,26 @@ statement offline with `SignRotation(KeyRotation{Product: product,
 Generation: nextGeneration, ReleaseKey: FormatPublicKey(newPublic),
 Expires: deadline}, recoveryPrivate)`. Deliver the resulting bytes to
 `Resolver.Rotate` or `Updater.Rotate` before resolving the next release.
-The statement has its own signature context. It names the product,
-recovery key ID, new release key, expiry and a strictly higher generation.
+Configure a persistent `ResolverConfig.State` before calling `Rotate`.
+A resolver with implicit memory-only state refuses rotation. The statement
+has its own signature context. It names the product, recovery key ID, new
+release key, expiry and a strictly higher generation.
+
+For the command-line tool, prepare `rotation.json` with `product`,
+`generation` and `release_key` (the new public key in `ed25519:...` form).
+Run the following command offline.
+
+```
+selfupdate rotate -key recovery.key -in rotation.json -out rotation.signed.json -expires 24h
+```
+
+The tool derives `recovery_id` and sets `expires`. Its default lifetime
+is 24 hours. Keep the window short because a still-valid older statement
+can be replayed to clients that have yet to rotate. Issue a fresh statement
+for clients that missed the window. `DecodeRotation` and the publisher
+reject unknown fields. Clients ignore unknown signed fields after
+verification. Duplicate keys and malformed statements are rejected with
+`ErrMalformedManifest`.
 
 Acceptance atomically stores the new authority and resets the serial
 sequence. Publish with that `generation` and a positive serial. Even a
@@ -298,8 +350,18 @@ key. Clients that have yet to receive the statement still trust the old
 key. A compromised signer can publish malicious software during this window.
 
 Start at generation zero (omitted). Ship the new public key and
-`Trust.Generation` in subsequent builds. Use `verify -generation N` for
-that generation. For manual verification load `State` and call
+`Trust.Generation` in subsequent builds. **A build that changes the offline
+recovery key must set `Trust.Generation` above every rotation generation
+ever issued.** A stored rotation takes precedence only when strictly newer
+than the build. The next accepted manifest clears superseded, inconsistent
+records. The state tracks the serial and payload hash by generation, so a
+higher build generation can start again at serial one.
+
+On `ErrNewerGeneration`, fetch the rotation statement, call `Rotate` and
+retry the check. If only the unknown new key signed the manifest, signature
+verification can return `ErrUnsigned` before the generation can be read.
+Distribute the rotation separately so clients can obtain it in that case.
+Use `verify -generation N` for that generation. For manual verification load `State` and call
 `StateData.EffectiveTrust` before `OpenManifest`. The latter alone has no
 persistent memory. Protect the state and the recovery key independently.
 

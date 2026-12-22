@@ -2,10 +2,15 @@ package selfupdate
 
 import (
 	"bytes"
+	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
+	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -138,4 +143,72 @@ func (r *Release) CheckArtifacts() error {
 		seen[k] = true
 	}
 	return nil
+}
+
+// FilePin identifies an uncompressed file by exact byte length and SHA-256.
+type FilePin struct {
+	SHA256 string `json:"sha256"`
+	Size   int64  `json:"size"`
+}
+
+func (r *Resolution) unpack(ctx context.Context, dst string, opts DownloadOptions) (*os.File, error) {
+	pin := r.artifact.Unpacked
+	limit := opts.MaxUnpackedSize
+	if limit < 0 {
+		return nil, ErrInvalid
+	}
+	if limit == 0 {
+		limit = 1 << 30
+	}
+	if pin.Size > limit {
+		return nil, fmt.Errorf("%w: unpacked size %d, limit %d", ErrTooLarge, pin.Size, limit)
+	}
+	cache := opts.CompressedPath
+	switch cache {
+	case "":
+		dir, err := os.MkdirTemp("", "selfupdate-")
+		if err != nil {
+			return nil, err
+		}
+		cache = filepath.Join(dir, "transfer")
+		defer func() { _ = os.Remove(cache); _ = os.Remove(dir) }()
+	case dst:
+		return nil, ErrInvalid
+	}
+	compressed, err := r.Download(ctx, cache, opts)
+	if err != nil {
+		return nil, err
+	}
+	defer closeQuietly(compressed)
+	reader, err := gzip.NewReader(compressed)
+	if err != nil {
+		return nil, err
+	}
+	defer closeQuietly(reader)
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			closeQuietly(out)
+			_ = os.Remove(dst)
+		}
+	}()
+	expected := Artifact{Size: pin.Size, SHA256: pin.SHA256}
+	if err = verifyStream(ctx, reader, out, &expected); err != nil {
+		return nil, err
+	}
+	if err = out.Sync(); err != nil {
+		return nil, err
+	}
+	if _, err = out.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	if err = r.fresh(ctx); err != nil {
+		return nil, err
+	}
+	ok = true
+	return out, nil
 }

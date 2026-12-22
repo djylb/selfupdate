@@ -14,6 +14,9 @@ import (
 	"time"
 )
 
+// ErrCorruptState reports an unreadable state document. Never reset it automatically.
+var ErrCorruptState = errors.New("selfupdate: corrupt state")
+
 // State keeps what an updater must remember between runs. It never holds
 // rules or decisions: those always come from the current manifest.
 type State interface {
@@ -71,7 +74,9 @@ type StateData struct {
 	Failed []FailedEdge `json:"failed,omitempty"`
 	// Downgraded lists versions left by a downgrade.
 	Downgraded []string `json:"downgraded,omitempty"`
-	// Serial is the highest manifest serial seen.
+	// SerialGeneration is the generation to which Serial and Hash belong.
+	SerialGeneration uint64 `json:"serial_generation,omitempty"`
+	// Serial is the highest manifest serial seen in SerialGeneration.
 	Serial uint64 `json:"serial,omitempty"`
 }
 
@@ -95,6 +100,9 @@ func (d *StateData) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements [json.Unmarshaler], keeping unknown fields.
 func (d *StateData) UnmarshalJSON(data []byte) error {
+	if err := checkDuplicateKeys(data); err != nil {
+		return err
+	}
 	type plain StateData
 	var p plain
 	if err := json.Unmarshal(data, &p); err != nil {
@@ -104,10 +112,18 @@ func (d *StateData) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &all); err != nil {
 		return err
 	}
+	if p.Serial > maxSerial || p.SerialGeneration > maxSerial || (p.Hash != "" && (p.Serial == 0 || !isHex(p.Hash, sha256.Size))) {
+		return errors.New("invalid serial or payload hash")
+	}
+	if p.Rotation != nil {
+		if _, err := p.Rotation.public(); err != nil {
+			return err
+		}
+	}
 	if all == nil {
 		return errors.New("selfupdate: state must be an object")
 	}
-	for _, k := range []string{"rotation", "handoff", "attempt", "hash", "install_id", "failed", "downgraded", "serial"} {
+	for _, k := range []string{"rotation", "handoff", "attempt", "hash", "install_id", "failed", "downgraded", "serial_generation", "serial"} {
 		delete(all, k)
 	}
 	*d = StateData(p)
@@ -115,17 +131,38 @@ func (d *StateData) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// Advance records a manifest as seen. A lower serial, or the same serial with
-// other content, fails with [ErrStaleManifest].
-func (d *StateData) Advance(serial uint64, hash [sha256.Size]byte) error {
-	h := hex.EncodeToString(hash[:])
-	switch {
-	case serial < d.Serial:
-		return fmt.Errorf("%w: serial %d, seen %d", ErrStaleManifest, serial, d.Serial)
-	case serial == d.Serial && d.Hash != "" && d.Hash != h:
-		return fmt.Errorf("%w: serial %d has other content", ErrStaleManifest, serial)
+// Advance records a signed manifest. Only a higher generation starts a
+// new sequence. Reusing a serial requires an identical payload.
+func (d *StateData) Advance(generation, serial uint64, hash [sha256.Size]byte) error {
+	if generation > maxSerial || serial == 0 || serial > maxSerial {
+		return ErrMalformedManifest
 	}
-	d.Serial, d.Hash = serial, h
+	if generation < d.generation() {
+		return ErrStaleManifest
+	}
+	h := hex.EncodeToString(hash[:])
+	if generation == d.SerialGeneration {
+		switch {
+		case serial < d.Serial:
+			return fmt.Errorf("%w: serial %d, seen %d", ErrStaleManifest, serial, d.Serial)
+		case serial == d.Serial && d.Hash != "" && d.Hash != h:
+			return fmt.Errorf("%w: serial %d has other content", ErrStaleManifest, serial)
+		}
+	}
+	if d.Rotation != nil && d.Rotation.Generation < generation {
+		d.Rotation = nil
+	}
+	d.SerialGeneration, d.Serial, d.Hash = generation, serial, h
+	return nil
+}
+
+func (d *StateData) accept(o *Opened, build Trust) error {
+	if err := d.Advance(o.Manifest.Generation, o.Manifest.Serial, o.Hash); err != nil {
+		return err
+	}
+	if k := d.Rotation; k != nil && k.Generation <= build.Generation && !k.matches(o.Manifest.Product, build) {
+		d.Rotation = nil
+	}
 	return nil
 }
 
@@ -145,7 +182,7 @@ func (s fileState) read() (StateData, error) {
 	}
 	var d StateData
 	if err := json.Unmarshal(data, &d); err != nil {
-		return StateData{}, fmt.Errorf("selfupdate: corrupt state: %w", err)
+		return StateData{}, fmt.Errorf("%w: %w", ErrCorruptState, err)
 	}
 	return d, nil
 }
@@ -154,19 +191,59 @@ func (s fileState) read() (StateData, error) {
 // lock.
 func (s fileState) Load(context.Context) (StateData, error) { return s.read() }
 
+// ResetCorruptState discards an unreadable state only after the caller
+// has confirmed recovery. It loses all revocations, serials and local
+// history. The next check starts from the compiled trust and MinSerial.
+// Custom stores can implement ResetCorrupt(context.Context) error.
+func ResetCorruptState(ctx context.Context, s State) error {
+	store, ok := s.(interface {
+		ResetCorrupt(ctx context.Context) error
+	})
+	if !ok {
+		return errors.ErrUnsupported
+	}
+	return store.ResetCorrupt(ctx)
+}
+
+// ResetCorruptState recovers the updater's state after user confirmation.
+func (u *Updater) ResetCorruptState(ctx context.Context) error {
+	st, err := u.state()
+	if err != nil {
+		return err
+	}
+	return ResetCorruptState(ctx, st)
+}
+
+func (s fileState) ResetCorrupt(ctx context.Context) error {
+	return s.write(ctx, nil)
+}
+
 // Update implements [State].
 func (s fileState) Update(ctx context.Context, fn func(*StateData) error) error {
+	if fn == nil {
+		return ErrInvalid
+	}
+	return s.write(ctx, fn)
+}
+
+func (s fileState) write(ctx context.Context, fn func(*StateData) error) error {
 	l, err := s.journal.lock(ctx, s.journal.Path+".lock")
 	if err != nil {
 		return err
 	}
 	defer closeQuietly(l)
 	d, err := s.read()
-	if err != nil {
+	switch {
+	case fn == nil && errors.Is(err, ErrCorruptState):
+		d = StateData{}
+	case err != nil:
 		return err
-	}
-	if err = fn(&d); err != nil {
-		return err
+	case fn == nil:
+		return fmt.Errorf("%w: refusing to reset healthy state", ErrInvalid)
+	default:
+		if err = fn(&d); err != nil {
+			return err
+		}
 	}
 	data, err := json.Marshal(&d)
 	if err != nil {
@@ -202,7 +279,7 @@ func ImportState(ctx context.Context, s State, snapshot []byte) error {
 	}
 	return s.Update(ctx, func(d *StateData) error {
 		if from.generation() > d.generation() {
-			d.Rotation, d.Serial, d.Hash = from.Rotation, from.Serial, from.Hash
+			d.Rotation, d.SerialGeneration, d.Serial, d.Hash = from.Rotation, from.SerialGeneration, from.Serial, from.Hash
 		} else if from.generation() == d.generation() && from.Serial > d.Serial {
 			d.Serial, d.Hash = from.Serial, from.Hash
 		}

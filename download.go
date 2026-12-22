@@ -23,6 +23,13 @@ const UnknownSize int64 = -1
 // DownloadOptions controls [Download] and [DownloadTo]. The zero value
 // downloads an artifact listed in a signed manifest.
 type DownloadOptions struct {
+	// CompressedPath optionally retains the verified gzip transfer and
+	// interrupted prefixes across DownloadPackage calls. Use a separate
+	// caller-owned scratch file. Empty uses private temporary storage.
+	CompressedPath string
+	// MaxUnpackedSize caps the signed output size for DownloadPackage.
+	// Zero means 1 GiB. Negative values are invalid.
+	MaxUnpackedSize int64
 	// Progress observes the transfer; nil means none.
 	Progress ProgressFunc
 	// MaxSize bounds an artifact of [UnknownSize], and must then be set.

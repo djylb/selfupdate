@@ -128,7 +128,10 @@ type ActionFunc func(ctx context.Context, a ActionContext) (ActionResult, error)
 type Updater struct {
 	// Mirror binds artifact mirrors from the winning signed manifest.
 	Mirror MirrorFunc
-	// Sources are queried concurrently for the highest valid manifest.
+	// SourceGrace bounds the wait after the first verified manifest.
+	// Zero means two seconds. Negative waits for all sources.
+	SourceGrace time.Duration
+	// Sources are queried concurrently by default.
 	// Artifacts are tried in order, starting with the winning source.
 	Sources []Source
 	// State remembers the serial, the rollout place and failures. Nil means
@@ -229,6 +232,8 @@ type Updater struct {
 	// InsecureAcceptStale accepts manifests older than one seen before, for
 	// recovering by hand.
 	InsecureAcceptStale bool
+	// SequentialSources stops after the first current, verified manifest.
+	SequentialSources bool
 }
 
 func (u *Updater) now() time.Time {
@@ -304,7 +309,7 @@ func (u *Updater) fetchState(ctx context.Context, opened *Opened, plan *Plan) (S
 	// move what later manifests are compared with.
 	if len(opened.KeyIDs) > 0 && !u.InsecureAcceptStale {
 		err = st.Update(ctx, func(d *StateData) error {
-			if aerr := d.accept(opened); aerr != nil {
+			if aerr := d.accept(opened, u.Trust); aerr != nil {
 				return aerr
 			}
 			d.ensureInstallID()
@@ -323,7 +328,7 @@ func (u *Updater) fetchState(ctx context.Context, opened *Opened, plan *Plan) (S
 	}
 	if len(opened.KeyIDs) > 0 && !u.InsecureAcceptStale {
 		probe := d
-		if err := probe.accept(opened); err != nil {
+		if err := probe.accept(opened, u.Trust); err != nil {
 			return state, err
 		}
 	}
@@ -426,6 +431,7 @@ func (u *Updater) Check(ctx context.Context) (*Plan, error) {
 	}
 	resolver, err := NewResolver(ResolverConfig{
 		State: st, Mirror: u.Mirror, Sources: u.Sources, Trust: u.Trust, Product: u.Product, Clock: u.Clock, MinSerial: minSerial,
+		SourceGrace: u.SourceGrace, SequentialSources: u.SequentialSources,
 	})
 	if err != nil {
 		return nil, err

@@ -197,6 +197,11 @@ func FuzzOpenManifest(f *testing.F) {
 	k := newTestKey(f)
 	f.Add(mustSign(f, sampleManifest(), k))
 	f.Add(mustSign(f, packageManifest(), k))
+	packed := packageManifest()
+	a := &packed.Releases[0].Artifacts[0]
+	a.Format = FormatGzip
+	a.Unpacked = &FilePin{Size: 7, SHA256: zero64}
+	f.Add(mustSign(f, packed, k))
 	payload, err := json.Marshal(packageManifest())
 	must(f, err)
 	for _, seed := range []string{`"version_code":-1`, `"version_code":7,"Version_Code":8`, `"future":1`} {

@@ -20,6 +20,7 @@ import (
 var (
 	ErrMalformedManifest   = errors.New("selfupdate: malformed manifest")
 	ErrUnsupportedManifest = errors.New("selfupdate: manifest needs capabilities this client lacks")
+	ErrNewerGeneration     = errors.New("selfupdate: newer key generation requires recovery statement")
 	ErrExpiredManifest     = errors.New("selfupdate: manifest expired")
 	ErrNoExpiry            = errors.New("selfupdate: manifest has no expiry")
 	ErrDigestMismatch      = errors.New("selfupdate: digest mismatch")
@@ -122,6 +123,10 @@ type Action struct {
 func (a Artifact) clone() Artifact {
 	c := a
 	c.Mirror = maps.Clone(a.Mirror)
+	if a.Unpacked != nil {
+		p := *a.Unpacked
+		c.Unpacked = &p
+	}
 	c.Requires = slices.Clone(a.Requires)
 	if a.Action != nil {
 		act := *a.Action
@@ -161,6 +166,8 @@ type Artifact struct {
 	Kind ArtifactKind `json:"package,omitempty"`
 	// Attrs pins platform identity for the caller to check.
 	Attrs PackageAttrs `json:"attrs,omitzero"`
+	// Unpacked pins the bytes DownloadPackage returns after gzip decoding.
+	Unpacked *FilePin `json:"unpacked,omitempty"`
 	// Mirror maps source IDs to immutable locations for this file.
 	Mirror map[string]MirrorRef `json:"mirror,omitempty"`
 	// Size is the exact size of the file in bytes.
@@ -373,6 +380,9 @@ func (a Artifact) validatePins() error {
 	if err != nil {
 		return err
 	}
+	if p := a.Unpacked; p != nil && (a.Format != FormatGzip || p.Size <= 0 || !isHex(p.SHA256, sha256.Size) || a.SHA256 == "") {
+		return fmt.Errorf("%w: invalid unpacked file pins", ErrMalformedManifest)
+	}
 	if err := a.Attrs.validate(kind); err != nil {
 		return err
 	}
@@ -458,7 +468,8 @@ type Opened struct {
 }
 
 // OpenManifest checks the signatures on data against t and the manifest's
-// validity period at time now, and returns the decoded manifest. Nothing in
+// validity period at time now, and returns the decoded manifest.
+// [ErrNewerGeneration] requests a rotation statement. Nothing in
 // the payload is looked at before the signatures pass.
 //
 // Decoding is lenient, so that new manifests reach old clients: unknown fields
@@ -485,7 +496,10 @@ func OpenManifest(data []byte, t Trust, now time.Time) (*Opened, error) {
 	if err := m.validateCore(); err != nil {
 		return nil, err
 	}
-	if m.Generation != t.Generation {
+	if m.Generation > t.Generation {
+		return nil, fmt.Errorf("%w: generation %d, have %d", ErrNewerGeneration, m.Generation, t.Generation)
+	}
+	if m.Generation < t.Generation {
 		return nil, fmt.Errorf("%w: key generation %d, want %d", ErrStaleManifest, m.Generation, t.Generation)
 	}
 	if !now.Before(m.Expires) && !t.InsecureAcceptExpired {

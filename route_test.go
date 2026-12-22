@@ -577,7 +577,7 @@ func TestStateKeepsUnknownFields(t *testing.T) {
 	must(t, os.WriteFile(p, []byte(`{"serial":3,"from_the_future":{"a":1}}`), 0o600))
 	s := testFileState(t, p)
 	must(t, s.Update(bg, func(d *StateData) error {
-		return d.Advance(4, [32]byte{1})
+		return d.Advance(0, 4, [32]byte{1})
 	}))
 	if data := readFile(t, p); !strings.Contains(data, "from_the_future") || !strings.Contains(data, `"serial":4`) {
 		t.Fatalf("state %s", data)

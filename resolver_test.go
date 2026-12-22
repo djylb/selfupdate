@@ -8,12 +8,13 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/djylb/timeshim"
 )
+
+func testClock() *timeshim.Fake { return timeshim.NewFake(testNow) }
 
 type resolverSource struct {
 	*DirSource
@@ -162,12 +163,16 @@ func TestHTTPArtifactURLs(t *testing.T) {
 // rendezvousSource waits until every source has entered Fetch.
 type rendezvousSource struct {
 	memSource
-	group *sync.WaitGroup
+	group chan struct{}
 }
 
 func (s rendezvousSource) Fetch(ctx context.Context) ([]byte, error) {
-	s.group.Done()
-	s.group.Wait()
+	select {
+	case s.group <- struct{}{}:
+	case <-s.group:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	return s.memSource.Fetch(ctx)
 }
 
@@ -182,14 +187,14 @@ func TestHighestVerifiedManifest(t *testing.T) {
 	fake := memSource{doc: mustSign(t, m, newTestKey(t))}
 	m.Expires = testNow
 	expired := memSource{doc: mustSign(t, m, key)}
-	var group sync.WaitGroup
-	group.Add(2)
-	cfg := ResolverConfig{Clock: clock, Product: "app", Trust: key.trust(), Sources: []Source{
-		rendezvousSource{memSource: old, group: &group}, resolverSource{fetchErr: io.EOF}, expired, fake, rendezvousSource{memSource: fresh, group: &group},
+	group := make(chan struct{})
+	cfg := ResolverConfig{Clock: clock, Product: "app", Trust: key.trust(), SourceGrace: -1, Sources: []Source{
+		rendezvousSource{memSource: old, group: group}, resolverSource{fetchErr: io.EOF}, expired, fake, rendezvousSource{memSource: fresh, group: group},
 	}}
 	r, err := NewResolver(cfg)
 	must(t, err)
-	ctx := t.Context()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
 	got, err := r.Exact(ctx, "1.2.0", Platform{}, "")
 	must(t, err)
 	if got.Serial != 9 {
@@ -370,4 +375,103 @@ func TestUpdaterRecovery(t *testing.T) {
 	if len(plan.Warnings) == 0 || plan.Candidate != nil {
 		t.Fatal("offered update without saving serial")
 	}
+}
+
+type fetchSource struct {
+	memSource
+	fetch func(context.Context) ([]byte, error)
+}
+
+func (s fetchSource) Fetch(ctx context.Context) ([]byte, error) { return s.fetch(ctx) }
+
+func TestSourceGrace(t *testing.T) {
+	for _, grace := range []time.Duration{0, 3 * time.Second} {
+		t.Run(grace.String(), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			clock := timeshim.NewFake(testNow)
+			key := newTestKey(t)
+			want := grace
+			if want == 0 {
+				want = 2 * time.Second
+			}
+			var joined bool
+			slow := fetchSource{fetch: func(child context.Context) ([]byte, error) {
+				if err := clock.WaitDeadline(child, testNow.Add(want)); err != nil {
+					return nil, err
+				}
+				clock.Advance(want)
+				<-child.Done()
+				joined = true
+				return nil, child.Err()
+			}}
+			r, err := NewResolver(ResolverConfig{Product: "app", Clock: clock, Trust: key.trust(), SourceGrace: grace, Sources: []Source{slow, memSource{doc: mustSign(t, sampleManifest(), key)}}})
+			must(t, err)
+			_, err = r.Exact(ctx, "1.2.0", Platform{}, "")
+			must(t, err)
+			if !joined || clock.Pending() != 0 || !clock.Now().Equal(testNow.Add(want)) {
+				t.Fatal("grace timeout did not cancel and join")
+			}
+		})
+	}
+}
+
+func TestSequentialSources(t *testing.T) {
+	key := newTestKey(t)
+	m := sampleManifest()
+	stale := memSource{doc: mustSign(t, m, key)}
+	m.Serial = 2
+	fresh := memSource{doc: mustSign(t, m, key)}
+	calls := 0
+	last := fetchSource{fetch: func(context.Context) ([]byte, error) { calls++; return nil, io.EOF }}
+	cfg := ResolverConfig{Product: "app", Clock: timeshim.NewFake(testNow), Trust: key.trust(), SequentialSources: true, Sources: []Source{resolverSource{fetchErr: io.EOF}, stale, fresh, last}}
+	r, err := NewResolver(cfg)
+	must(t, err)
+	ctx := t.Context()
+	got, err := r.Exact(ctx, "1.2.0", Platform{}, "")
+	must(t, err)
+	if got.Serial != 1 || calls != 0 {
+		t.Fatalf("first answer %d, calls %d", got.Serial, calls)
+	}
+	cfg.MinSerial = 2
+	r, err = NewResolver(cfg)
+	must(t, err)
+	got, err = r.Exact(ctx, "1.2.0", Platform{}, "")
+	must(t, err)
+	if got.Serial != 2 || calls != 0 {
+		t.Fatalf("fallback %d, calls %d", got.Serial, calls)
+	}
+}
+
+func TestUnsupportedSerialFloor(t *testing.T) {
+	key := newTestKey(t)
+	m := sampleManifest()
+	old := memSource{doc: mustSign(t, m, key)}
+	m.Serial = 5
+	m.Requires = []string{"future"}
+	high := memSource{doc: mustSign(t, m, key)}
+	state := testFileState(t, filepath.Join(t.TempDir(), "state"))
+	cfg := ResolverConfig{Product: "app", Clock: timeshim.NewFake(testNow), Trust: key.trust(), State: state, Sources: []Source{old, high}}
+	r, err := NewResolver(cfg)
+	must(t, err)
+	ctx := t.Context()
+	if _, err = r.Exact(ctx, "1.2.0", Platform{}, ""); !errors.Is(err, ErrClientTooOld) || !errors.Is(err, ErrUnsupportedManifest) {
+		t.Fatalf("unsupported: %v", err)
+	}
+	d, err := state.Load(ctx)
+	must(t, err)
+	if d.Serial != 5 || d.Hash == "" {
+		t.Fatalf("state %+v", d)
+	}
+	u := Updater{Product: "app", Current: "1.0.0", Trust: key.trust(), Clock: cfg.Clock, Sources: []Source{old}, State: state}
+	if _, err = u.Check(ctx); !errors.Is(err, ErrStaleManifest) {
+		t.Fatalf("replay: %v", err)
+	}
+	u.Sources = cfg.Sources
+	u.OnManifest = func(context.Context, *Opened) error { t.Fatal("unsupported manifest reached policy"); return nil }
+	if _, err = u.Check(ctx); !errors.Is(err, ErrClientTooOld) {
+		t.Fatalf("updater: %v", err)
+	}
+	_, err = r.Upgrade(ctx, Query{Current: "1.0.0", Capabilities: []string{"future"}}, Platform{})
+	must(t, err)
 }

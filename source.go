@@ -24,7 +24,7 @@ var ErrHTTPStatus = errors.New("selfupdate: unexpected HTTP status")
 type Source interface {
 	// Fetch returns the signed manifest document, as produced by
 	// [SignManifest]. Resolvers call Fetch concurrently across sources
-	// and join every call. Honor cancellation and bound blocking I/O.
+	// by default and join every call. Honor cancellation and bound blocking I/O.
 	Fetch(ctx context.Context) ([]byte, error)
 	// Open returns the content of the artifact a, as listed in the
 	// manifest, from byte offset on. offset is zero or a resumption point
@@ -235,4 +235,59 @@ func (s *HTTPSource) ArtifactURLs(a Artifact) []string {
 		return nil
 	}
 	return []string{loc}
+}
+
+// RepositoryMirror binds one signed source ID to a caller-approved HTTP
+// base. It requests base/repository@commit/filename, even for absolute
+// artifact URLs. No origin, directory, query or fragment is forwarded.
+func RepositoryMirror(id, base string, client *http.Client) MirrorFunc {
+	return func(source MirrorSource, ref MirrorRef) Source {
+		if id != source.ID {
+			return nil
+		}
+		return &repositorySource{base: base, revision: source.Repository + "@" + ref.Commit, client: client}
+	}
+}
+
+type repositorySource struct {
+	client         *http.Client
+	base, revision string
+}
+
+func (*repositorySource) Fetch(context.Context) ([]byte, error) { return nil, errors.ErrUnsupported }
+
+func (s *repositorySource) location(a Artifact) (string, error) {
+	base, err := url.Parse(s.base)
+	if err != nil || base.Host == "" || (base.Scheme != "https" && base.Scheme != "http") || base.User != nil || base.RawQuery != "" || base.Fragment != "" {
+		return "", fmt.Errorf("%w: invalid repository mirror base", ErrInvalid)
+	}
+	origin, err := url.Parse(a.URL)
+	if err != nil {
+		return "", fmt.Errorf("%w: artifact URL: %w", ErrMalformedManifest, err)
+	}
+	path := origin.EscapedPath()
+	name, err := url.PathUnescape(path[strings.LastIndexByte(path, '/')+1:])
+	if err != nil || name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
+		return "", fmt.Errorf("%w: invalid artifact file name", ErrMalformedManifest)
+	}
+	base.Path = strings.TrimSuffix(base.Path, "/") + "/" + s.revision + "/" + name
+	base.RawPath = ""
+	return base.String(), nil
+}
+
+func (s *repositorySource) ArtifactURLs(a Artifact) []string {
+	loc, err := s.location(a)
+	if err != nil {
+		return nil
+	}
+	return []string{loc}
+}
+
+func (s *repositorySource) Open(ctx context.Context, a Artifact, offset int64) (io.ReadCloser, int64, error) {
+	loc, err := s.location(a)
+	if err != nil {
+		return nil, 0, err
+	}
+	a.URL = loc
+	return (&HTTPSource{Client: s.client}).Open(ctx, a, offset)
 }

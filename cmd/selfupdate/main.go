@@ -8,6 +8,7 @@
 //	selfupdate artifact -name app -os linux -arch amd64 [-format tar.gz] [-url URL] [-member app]
 //	        [-into manifest.json -version 1.5.0 [-channel beta] [-notes text] [-provides cap]...] dist/app_linux_amd64.tar.gz
 //	selfupdate sign -key release.key [-expires 720h] [-serial n] [-in manifest.json] [-out manifest.signed.json]
+//	selfupdate rotate -key recovery.key [-expires 24h] [-in rotation.json] [-out rotation.signed.json]
 //	selfupdate lint [-in manifest.json] [-previous old.json] [-budget n]
 //	selfupdate simulate [-in manifest.json] [-budget n]
 //	selfupdate revert -from old.json -in manifest.json [-out manifest.json]
@@ -67,7 +68,7 @@ func main() {
 	}
 }
 
-const usage = "usage: selfupdate keygen|pubkey|artifact|sign|lint|simulate|revert|verify|sign-file|verify-file [flags]"
+const usage = "usage: selfupdate keygen|pubkey|artifact|sign|rotate|lint|simulate|revert|verify|sign-file|verify-file [flags]"
 
 func run(args []string, stdin io.Reader, stdout io.Writer) error {
 	if len(args) == 0 {
@@ -78,6 +79,7 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 		"pubkey":      pubkey,
 		"artifact":    artifact,
 		"sign":        signCmd,
+		"rotate":      rotateCmd,
 		"lint":        lint,
 		"simulate":    simulate,
 		"revert":      revert,
@@ -308,6 +310,42 @@ func readTrust(pubs []string) (selfupdate.Trust, error) {
 		t.Keys = append(t.Keys, selfupdate.TrustedKey{Public: pub})
 	}
 	return t, nil
+}
+
+func rotateCmd(args []string, stdin io.Reader, stdout io.Writer) error {
+	return rotateAt(args, stdin, stdout, time.Now().UTC())
+}
+
+func rotateAt(args []string, stdin io.Reader, stdout io.Writer, now time.Time) error {
+	flags := flag.NewFlagSet("rotate", flag.ContinueOnError)
+	key := flags.String("key", "", "offline recovery private key file")
+	expires := flags.Duration("expires", 24*time.Hour, "statement validity from now")
+	in := flags.String("in", "-", "key rotation JSON")
+	out := flags.String("out", "-", "signed rotation statement")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 || *expires <= 0 {
+		return errors.New("rotate: expected flags only and a positive -expires")
+	}
+	data, err := readInput(*in, stdin)
+	if err != nil {
+		return err
+	}
+	k, err := selfupdate.DecodeRotation(data)
+	if err != nil {
+		return err
+	}
+	priv, err := readPrivate(*key)
+	if err != nil {
+		return err
+	}
+	k.Expires = now.Add(*expires)
+	signed, err := selfupdate.SignRotation(k, priv)
+	if err != nil {
+		return err
+	}
+	return writeOutput(*out, stdout, append(signed, '\n'))
 }
 
 func signCmd(args []string, stdin io.Reader, stdout io.Writer) error {
