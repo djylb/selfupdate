@@ -55,6 +55,8 @@ type Candidate struct {
 	// Product, Version and Current identify the release and the version
 	// being replaced.
 	Product, Version, Current string
+	// MinPeerVersion is the signed compatibility hint.
+	MinPeerVersion string
 	// Notes is the release notes.
 	Notes string
 	// Channels and Labels come from the release.
@@ -124,9 +126,10 @@ type ActionFunc func(ctx context.Context, a ActionContext) (ActionResult, error)
 // [Updater.RecordOutcome], commits after a health check when the status is
 // pending, and from time to time calls [Updater.Update] and restarts.
 type Updater struct {
-	// Sources provide the signed manifest and the artifacts, tried in order.
-	// A source behind the highest serial seen is passed over, and an artifact
-	// missing from one source is fetched from the next. Required.
+	// Mirror binds artifact mirrors from the winning signed manifest.
+	Mirror MirrorFunc
+	// Sources are queried concurrently for the highest valid manifest.
+	// Artifacts are tried in order, starting with the winning source.
 	Sources []Source
 	// State remembers the serial, the rollout place and failures. Nil means
 	// a [FileState] next to the journal.
@@ -301,7 +304,7 @@ func (u *Updater) fetchState(ctx context.Context, opened *Opened, plan *Plan) (S
 	// move what later manifests are compared with.
 	if len(opened.KeyIDs) > 0 && !u.InsecureAcceptStale {
 		err = st.Update(ctx, func(d *StateData) error {
-			if aerr := d.Advance(m.Serial, opened.Hash); aerr != nil {
+			if aerr := d.accept(opened); aerr != nil {
 				return aerr
 			}
 			d.ensureInstallID()
@@ -316,12 +319,11 @@ func (u *Updater) fetchState(ctx context.Context, opened *Opened, plan *Plan) (S
 	}
 	d, err := st.Load(ctx)
 	if err != nil {
-		plan.Warnings = append(plan.Warnings, fmt.Errorf("selfupdate: state not read: %w", err))
-		return state, nil
+		return state, fmt.Errorf("selfupdate: state not read: %w", err)
 	}
 	if len(opened.KeyIDs) > 0 && !u.InsecureAcceptStale {
 		probe := d
-		if err := probe.Advance(m.Serial, opened.Hash); err != nil {
+		if err := probe.accept(opened); err != nil {
 			return state, err
 		}
 	}
@@ -418,12 +420,17 @@ func (u *Updater) Check(ctx context.Context) (*Plan, error) {
 	if u.InsecureAcceptStale {
 		minSerial = 0
 	}
+	st, err := u.state()
+	if err != nil {
+		return nil, err
+	}
 	resolver, err := NewResolver(ResolverConfig{
-		Sources: u.Sources, Trust: u.Trust, Product: u.Product, Clock: u.Clock, MinSerial: minSerial,
+		State: st, Mirror: u.Mirror, Sources: u.Sources, Trust: u.Trust, Product: u.Product, Clock: u.Clock, MinSerial: minSerial,
 	})
 	if err != nil {
 		return nil, err
 	}
+	resolver.insecureAcceptStale = u.InsecureAcceptStale
 	if _, versionErr := ParseVersion(u.Current); versionErr != nil {
 		return nil, fmt.Errorf("selfupdate: current version %q: %w", u.Current, versionErr)
 	}
@@ -438,6 +445,9 @@ func (u *Updater) Check(ctx context.Context) (*Plan, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A read-only check may explain the route, but cannot offer an update
+	// until its replay protection is durable.
+	saved := len(plan.Warnings) == 0
 	m := opened.Manifest
 	if u.OnManifest != nil {
 		if err = u.OnManifest(ctx, opened); err != nil {
@@ -449,8 +459,8 @@ func (u *Updater) Check(ctx context.Context) (*Plan, error) {
 		return nil, err
 	}
 	platform := u.platform()
-	if platform.Kind == KindImage {
-		return nil, fmt.Errorf("%w: use Resolver to select images", ErrInvalid)
+	if platform.Kind == KindImage || platform.Kind.isPackage() {
+		return nil, fmt.Errorf("%w: use Resolver for images and packages", ErrInvalid)
 	}
 	q := Query{
 		Current: u.Current, Name: u.name(), OS: platform.OS, Arch: platform.Arch, Variant: platform.Variant, Kind: platform.Kind, Target: u.Target, InstallID: state.InstallID,
@@ -466,7 +476,7 @@ func (u *Updater) Check(ctx context.Context) (*Plan, error) {
 		route.Status, route.Next, route.Artifact = RouteHandoffPending, nil, nil
 		return plan, nil
 	}
-	if route.Next == nil {
+	if route.Next == nil || !saved {
 		return plan, nil
 	}
 	maxSize := u.MaxArtifactSize
@@ -485,21 +495,22 @@ func (u *Updater) Check(ctx context.Context) (*Plan, error) {
 		}
 	}
 	c := &Candidate{
-		Published:  m.Published,
-		from:       u,
-		resolution: resolver.resolution(opened, source, route.Next, route.Artifact),
-		Product:    m.Product,
-		Version:    route.Next.Version,
-		Channels:   route.Next.Channels,
-		Labels:     route.Next.Labels,
-		Current:    u.Current,
-		Notes:      route.Next.Notes,
-		KeyIDs:     opened.KeyIDs,
-		Attrs:      route.Next.Attrs,
-		Artifact:   route.Artifact.clone(),
-		artifact:   route.Artifact.clone(),
-		Downgrade:  route.Downgrade,
-		Reinstall:  route.Reinstall,
+		Published:      m.Published,
+		from:           u,
+		resolution:     resolver.resolution(opened, source, route.Next, route.Artifact),
+		Product:        m.Product,
+		Version:        route.Next.Version,
+		Channels:       route.Next.Channels,
+		Labels:         route.Next.Labels,
+		Current:        u.Current,
+		MinPeerVersion: route.Next.MinPeerVersion,
+		Notes:          route.Next.Notes,
+		KeyIDs:         opened.KeyIDs,
+		Attrs:          route.Next.Attrs,
+		Artifact:       route.Artifact.clone(),
+		artifact:       route.Artifact.clone(),
+		Downgrade:      route.Downgrade,
+		Reinstall:      route.Reinstall,
 	}
 	if u.Authorize != nil {
 		if err := u.Authorize(ctx, c); err != nil {

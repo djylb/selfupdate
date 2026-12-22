@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/djylb/selfupdate"
@@ -83,20 +84,23 @@ func ExampleSignManifest() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	binary := []byte("the linux/amd64 build")
+	binary := []byte("the linux/amd64 package")
 	d := selfupdate.DigestsOf(binary)
 	m := &selfupdate.Manifest{
 		Format:    selfupdate.ManifestFormat,
 		Serial:    1,
 		Baseline:  []selfupdate.Rule{},
 		Product:   "app",
-		Published: time.Now(),
-		Expires:   time.Now().Add(30 * 24 * time.Hour),
+		Published: time.Unix(1, 0).UTC(),
+		Expires:   time.Unix(1, 0).UTC().Add(30 * 24 * time.Hour),
+		Sources:   []selfupdate.MirrorSource{{ID: "cache", Repository: "owner/files"}},
 		Releases: []selfupdate.Release{{
-			Version: "1.5.0",
+			Version: "1.5.0", MinPeerVersion: "1.0.0",
+			Channels: []string{"stable"}, Rollout: &selfupdate.Rollout{Percent: 25},
 			Artifacts: []selfupdate.Artifact{{
-				Name: "app", OS: "linux", Arch: "amd64",
-				URL:    "app-1.5.0-linux-amd64",
+				Name: "app", OS: "linux", Arch: "amd64", Kind: selfupdate.KindDEB,
+				Mirror: map[string]selfupdate.MirrorRef{"cache": {Commit: strings.Repeat("a", 40)}},
+				URL:    "app-1.5.0-linux-amd64.deb",
 				Size:   int64(len(binary)),
 				SHA256: fmt.Sprintf("%x", d.SHA256),
 				Format: selfupdate.FormatRaw,
@@ -144,4 +148,25 @@ func ExampleCompareVersions() {
 	c, _ := selfupdate.CompareVersions("1.0.0-rc.2", "1.0.0")
 	fmt.Println(c)
 	// Output: -1
+}
+
+// ExampleSignRotation prepares a statement for a separate recovery channel.
+func ExampleSignRotation() {
+	_, cold, err := selfupdate.GenerateKey()
+	if err != nil {
+		log.Fatal(err)
+	}
+	next, _, err := selfupdate.GenerateKey()
+	if err != nil {
+		log.Fatal(err)
+	}
+	statement, err := selfupdate.SignRotation(selfupdate.KeyRotation{
+		Product: "app", Generation: 1, ReleaseKey: selfupdate.FormatPublicKey(next),
+		Expires: time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC),
+	}, cold)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(len(statement) > 0)
+	// Output: true
 }

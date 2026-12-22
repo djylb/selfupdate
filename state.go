@@ -55,6 +55,8 @@ type Handoff struct {
 
 // StateData is the content of a [State].
 type StateData struct {
+	// Rotation records the last accepted recovery even after the statement expires.
+	Rotation *KeyRotation `json:"rotation,omitempty"`
 	// Handoff is the update awaiting [ConfirmHandoff], if any.
 	Handoff *Handoff `json:"handoff,omitempty"`
 	// Attempt is the update applied last and not yet known to have held.
@@ -102,7 +104,10 @@ func (d *StateData) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &all); err != nil {
 		return err
 	}
-	for _, k := range []string{"handoff", "attempt", "hash", "install_id", "failed", "downgraded", "serial"} {
+	if all == nil {
+		return errors.New("selfupdate: state must be an object")
+	}
+	for _, k := range []string{"rotation", "handoff", "attempt", "hash", "install_id", "failed", "downgraded", "serial"} {
 		delete(all, k)
 	}
 	*d = StateData(p)
@@ -126,8 +131,8 @@ func (d *StateData) Advance(serial uint64, hash [sha256.Size]byte) error {
 
 type fileState struct{ journal Journal }
 
-// FileState keeps the state in a file. A damaged file counts as a first run,
-// since the worst this can cause is accepting an older manifest once.
+// FileState keeps the state in a file. A damaged file fails closed so a revoked
+// release key cannot regain authority.
 func FileState(path string) State { return fileState{journal: Journal{Path: path}} }
 
 func (s fileState) read() (StateData, error) {
@@ -139,8 +144,8 @@ func (s fileState) read() (StateData, error) {
 		return StateData{}, err
 	}
 	var d StateData
-	if json.Unmarshal(data, &d) != nil {
-		return StateData{}, nil //nolint:nilerr // a damaged file counts as a first run, as FileState documents
+	if err := json.Unmarshal(data, &d); err != nil {
+		return StateData{}, fmt.Errorf("selfupdate: corrupt state: %w", err)
 	}
 	return d, nil
 }
@@ -188,15 +193,17 @@ func ConfirmHandoff(ctx context.Context, s State) error {
 }
 
 // ImportState takes over a snapshot from [ActionContext].StateSnapshot, so an
-// installation in a new layout keeps its serial and rollout place. It only
-// moves the serial up.
+// installation in a new layout keeps its key generation, serial and rollout
+// place. Only import trusted local snapshots.
 func ImportState(ctx context.Context, s State, snapshot []byte) error {
 	var from StateData
 	if err := json.Unmarshal(snapshot, &from); err != nil {
 		return fmt.Errorf("selfupdate: state snapshot: %w", err)
 	}
 	return s.Update(ctx, func(d *StateData) error {
-		if from.Serial > d.Serial {
+		if from.generation() > d.generation() {
+			d.Rotation, d.Serial, d.Hash = from.Rotation, from.Serial, from.Hash
+		} else if from.generation() == d.generation() && from.Serial > d.Serial {
 			d.Serial, d.Hash = from.Serial, from.Hash
 		}
 		if d.InstallID == "" {

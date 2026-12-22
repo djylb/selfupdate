@@ -196,6 +196,14 @@ func TestDetachedArtifactSignature(t *testing.T) {
 func FuzzOpenManifest(f *testing.F) {
 	k := newTestKey(f)
 	f.Add(mustSign(f, sampleManifest(), k))
+	f.Add(mustSign(f, packageManifest(), k))
+	payload, err := json.Marshal(packageManifest())
+	must(f, err)
+	for _, seed := range []string{`"version_code":-1`, `"version_code":7,"Version_Code":8`, `"future":1`} {
+		data, marshalErr := json.Marshal(envelope{Payload: bytes.Replace(payload, []byte(`"version_code":7`), []byte(seed), 1)})
+		must(f, marshalErr)
+		f.Add(data)
+	}
 	f.Add([]byte(`{"payload":"e30=","signatures":[]}`))
 	f.Add([]byte(`{}`))
 	trust := k.trust()
@@ -307,7 +315,7 @@ func TestManifestArtifactKinds(t *testing.T) {
 			opened, err := OpenManifest(data, key.trust(), testNow)
 			must(t, err)
 			if got := opened.Manifest.Releases[0].Artifacts[0].Kind; got != tc.kind {
-				t.Fatalf("kind = %d, want %d", got, tc.kind)
+				t.Fatalf("kind = %s, want %s", got, tc.kind)
 			}
 		})
 	}

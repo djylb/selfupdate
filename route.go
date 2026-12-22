@@ -245,7 +245,7 @@ type Route struct {
 // so a build exports these together with its own.
 func LibraryCapabilities() []string {
 	return []string{
-		"action:" + actionReplace, "digest:sha256", "digest:sha512",
+		packageCapability, "action:" + actionReplace, "digest:sha256", "digest:sha512",
 		"format:gz", "format:raw", "format:tar", "format:tar.gz", "format:zip",
 	}
 }
@@ -681,7 +681,7 @@ func (a Artifact) matches(name string, p Platform) bool {
 	kind, err := a.resolveKind()
 	return err == nil && a.Name == name && (a.OS == "" || a.OS == p.OS) &&
 		(a.Arch == "" || a.Arch == p.Arch) && a.Variant == p.Variant &&
-		(kind == p.Kind || (p.Kind == 0 && kind != KindImage))
+		(kind == p.Kind || (p.Kind == "" && (kind == KindFile || kind == KindArchive)))
 }
 
 // selectArtifact returns the first artifact of r for the platform that caps

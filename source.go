@@ -23,7 +23,8 @@ var ErrHTTPStatus = errors.New("selfupdate: unexpected HTTP status")
 // not be trusted. [HTTPSource] and [DirSource] cover the common cases.
 type Source interface {
 	// Fetch returns the signed manifest document, as produced by
-	// [SignManifest].
+	// [SignManifest]. Resolvers call Fetch concurrently across sources
+	// and join every call. Honor cancellation and bound blocking I/O.
 	Fetch(ctx context.Context) ([]byte, error)
 	// Open returns the content of the artifact a, as listed in the
 	// manifest, from byte offset on. offset is zero or a resumption point

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -40,6 +41,10 @@ type Manifest struct {
 	// it limits how long an attacker can replay an old signed manifest to
 	// hold clients back on a vulnerable version.
 	Expires time.Time `json:"expires"`
+	// Sources describes artifact mirrors in preference order.
+	Sources []MirrorSource `json:"sources,omitempty"`
+	// Generation identifies the release key generation after recovery.
+	Generation uint64 `json:"generation,omitempty"`
 	// Facts declares the facts rules may ask about.
 	Facts map[string]Fact `json:"facts,omitempty"`
 	// Product names what the manifest is for. Clients check it, so that a
@@ -59,8 +64,8 @@ type Manifest struct {
 	Rules []Rule `json:"rules,omitempty"`
 	// Format is [ManifestFormat].
 	Format int `json:"format"`
-	// Serial grows with every manifest of the product, also across formats
-	// and maintenance lines; clients refuse lower ones. 1 to 2^53-1.
+	// Serial grows within each generation, across formats and maintenance
+	// lines. Clients refuse lower values. Range 1 to 2^53-1.
 	Serial uint64 `json:"serial"`
 }
 
@@ -70,6 +75,8 @@ type Release struct {
 	Rollout *Rollout `json:"rollout,omitempty"`
 	// Version is a semantic version.
 	Version string `json:"version"`
+	// MinPeerVersion is the minimum compatible peer version, for caller policy.
+	MinPeerVersion string `json:"min_peer_version,omitempty"`
 	// Notes is free text for humans.
 	Notes string `json:"notes,omitempty"`
 	// Channels lists the channels the release is in. Empty means the default
@@ -87,9 +94,9 @@ type Release struct {
 	Provides []string `json:"provides,omitempty"`
 	// Attrs is passed through to the caller.
 	Attrs json.RawMessage `json:"attrs,omitempty"`
-	// Artifacts lists the downloadable files of the release. For one name
-	// and platform the first usable one is taken, so a new format can be
-	// listed before an old one.
+	// Artifacts lists the downloadable files of the release. Publish at
+	// most one per name, platform and kind. The first usable match wins
+	// when a wildcard and a specific platform both match.
 	Artifacts []Artifact `json:"artifacts"`
 }
 
@@ -114,6 +121,7 @@ type Action struct {
 //goland:noinspection GoMixedReceiverTypes
 func (a Artifact) clone() Artifact {
 	c := a
+	c.Mirror = maps.Clone(a.Mirror)
 	c.Requires = slices.Clone(a.Requires)
 	if a.Action != nil {
 		act := *a.Action
@@ -122,18 +130,6 @@ func (a Artifact) clone() Artifact {
 	}
 	return c
 }
-
-// ArtifactKind describes how a release artifact is consumed.
-type ArtifactKind int
-
-const (
-	// KindArchive is a packed file or directory.
-	KindArchive ArtifactKind = iota + 1
-	// KindImage is a container image pinned by SHA-256.
-	KindImage
-	// KindFile is an unpacked file.
-	KindFile
-)
 
 // Artifact is one downloadable file of a release.
 type Artifact struct {
@@ -155,16 +151,18 @@ type Artifact struct {
 	// a relative URL against the manifest URL, [DirSource] takes a path
 	// below its directory.
 	URL string `json:"url"`
-	// SHA256 and SHA512 are hex digests of the file. At least one is
-	// required; when both are present both are checked.
+	// SHA256 and SHA512 are hex digests of the file. Packages require
+	// SHA256. Files and archives need at least one. Both are checked if present.
 	SHA256 string `json:"sha256,omitempty"`
 	SHA512 string `json:"sha512,omitempty"`
 	// Requires lists capabilities needed to use this artifact.
 	Requires []string `json:"requires,omitempty"`
-	// Kind is inferred from Format when zero. An explicit file or archive
-	// kind must match Format. Images require KindImage and omit Format.
-	// JSON includes Kind only for images.
-	Kind ArtifactKind `json:"kind,omitempty"`
+	// Kind selects a package type. A zero value infers file or archive from Format.
+	Kind ArtifactKind `json:"package,omitempty"`
+	// Attrs pins platform identity for the caller to check.
+	Attrs PackageAttrs `json:"attrs,omitzero"`
+	// Mirror maps source IDs to immutable locations for this file.
+	Mirror map[string]MirrorRef `json:"mirror,omitempty"`
 	// Size is the exact size of the file in bytes.
 	Size int64 `json:"size"`
 	// Format is how the file is packed.
@@ -183,9 +181,20 @@ func (a Artifact) MarshalJSON() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	wire := artifactJSON(a)
-	if kind != KindImage {
-		wire.Kind = 0
+	wire := struct {
+		artifactJSON
+		Numeric int `json:"kind,omitempty"`
+	}{artifactJSON: artifactJSON(a)}
+	switch kind {
+	case KindImage:
+		wire.Numeric = 2
+		wire.Kind = ""
+	case KindArchive, KindFile:
+		wire.Kind = ""
+	default:
+		if !slices.Contains(wire.Requires, packageCapability) {
+			wire.Requires = append(slices.Clone(wire.Requires), packageCapability)
+		}
 	}
 	if a.Variant != "" {
 		wire.Arch += "/" + a.Variant
@@ -207,7 +216,7 @@ func (a *Artifact) UnmarshalJSON(data []byte) error {
 
 func decodeArtifact(data []byte, strict bool) (Artifact, error) {
 	var wire struct {
-		Kind json.RawMessage `json:"kind"`
+		Numeric json.RawMessage `json:"kind"`
 		artifactJSON
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
@@ -218,37 +227,54 @@ func decodeArtifact(data []byte, strict bool) (Artifact, error) {
 		return Artifact{}, err
 	}
 	a := Artifact(wire.artifactJSON)
-	if wire.Kind != nil {
-		if err := json.Unmarshal(wire.Kind, &a.Kind); err != nil {
-			return Artifact{}, err
+	if wire.Numeric != nil {
+		var numeric int
+		if err := json.Unmarshal(wire.Numeric, &numeric); err != nil || a.Kind != "" {
+			return Artifact{}, fmt.Errorf("%w: ambiguous artifact kind", ErrMalformedManifest)
 		}
-		if a.Kind == 0 {
-			return Artifact{}, fmt.Errorf("%w: artifact %s has invalid kind", ErrMalformedManifest, a.Name)
+		switch numeric {
+		case 1:
+			a.Kind = KindArchive
+		case 2:
+			a.Kind = KindImage
+		case 3:
+			a.Kind = KindFile
+		default:
+			return Artifact{}, fmt.Errorf("%w: invalid artifact kind %d", ErrMalformedManifest, numeric)
 		}
 	}
+	a.Arch, a.Variant, _ = strings.Cut(a.Arch, "/")
 	kind, err := a.resolveKind()
 	if err != nil {
 		return Artifact{}, err
 	}
 	a.Kind = kind
-	a.Arch, a.Variant, _ = strings.Cut(a.Arch, "/")
 	return a, nil
 }
 
 //goland:noinspection GoMixedReceiverTypes
 func (a Artifact) resolveKind() (ArtifactKind, error) {
+	if strings.Contains(a.Arch+a.Variant, "/") || (a.Variant != "" && a.Arch == "") {
+		return "", fmt.Errorf("%w: invalid architecture or variant", ErrMalformedManifest)
+	}
 	if a.Kind == KindImage && a.Format == FormatUnknown {
 		return KindImage, nil
 	}
 	if !a.Format.valid() {
-		return 0, fmt.Errorf("%w: artifact %s needs a valid format or explicit image kind", ErrMalformedManifest, a.Name)
+		return "", fmt.Errorf("%w: artifact %s needs a valid format or explicit image kind", ErrMalformedManifest, a.Name)
 	}
 	kind := KindFile
 	if a.Format.archive() {
 		kind = KindArchive
 	}
-	if a.Kind != 0 && a.Kind != kind {
-		return 0, fmt.Errorf("%w: artifact %s kind %d conflicts with format %s", ErrMalformedManifest, a.Name, a.Kind, a.Format)
+	if a.Kind.isPackage() {
+		if !validPackageName(a.Kind) || a.Format.archive() || a.Action != nil || a.Image != "" {
+			return "", fmt.Errorf("%w: invalid package %q", ErrMalformedManifest, a.Kind)
+		}
+		return a.Kind, nil
+	}
+	if a.Kind != "" && a.Kind != kind {
+		return "", fmt.Errorf("%w: artifact %s kind %s conflicts with format %s", ErrMalformedManifest, a.Name, a.Kind, a.Format)
 	}
 	return kind, nil
 }
@@ -347,17 +373,20 @@ func (a Artifact) validatePins() error {
 	if err != nil {
 		return err
 	}
+	if err := a.Attrs.validate(kind); err != nil {
+		return err
+	}
 	switch {
 	case kind == KindImage:
 		if a.Name == "" || a.Image == "" || strings.ContainsAny(a.Image, "@ \t\r\n?#") || strings.Contains(a.Image, "//") ||
-			a.URL != "" ||
+			a.URL != "" || len(a.Mirror) > 0 ||
 			strings.Contains(a.Image[strings.LastIndex(a.Image, "/")+1:], ":") ||
 			!isHex(a.SHA256, sha256.Size) || a.SHA512 != "" || a.Action != nil {
 			return fmt.Errorf("%w: invalid image artifact %s", ErrMalformedManifest, a.Name)
 		}
 	case a.Name == "", a.URL == "":
 		return fmt.Errorf("%w: artifact without name or url", ErrMalformedManifest)
-	case a.SHA256 == "" && a.SHA512 == "":
+	case a.SHA256 == "" && (a.SHA512 == "" || kind.isPackage()):
 		return fmt.Errorf("%w: artifact %s without digest", ErrMalformedManifest, a.Name)
 	case a.SHA256 != "" && !isHex(a.SHA256, sha256.Size):
 		return fmt.Errorf("%w: artifact %s: bad sha256", ErrMalformedManifest, a.Name)
@@ -456,6 +485,9 @@ func OpenManifest(data []byte, t Trust, now time.Time) (*Opened, error) {
 	if err := m.validateCore(); err != nil {
 		return nil, err
 	}
+	if m.Generation != t.Generation {
+		return nil, fmt.Errorf("%w: key generation %d, want %d", ErrStaleManifest, m.Generation, t.Generation)
+	}
 	if !now.Before(m.Expires) && !t.InsecureAcceptExpired {
 		return nil, fmt.Errorf("%w at %s", ErrExpiredManifest, m.Expires.Format(time.RFC3339))
 	}
@@ -468,23 +500,25 @@ func decodeLenient(payload []byte) (*Manifest, error) {
 		return nil, fmt.Errorf("%w: %w", ErrMalformedManifest, err)
 	}
 	var w struct {
-		Published time.Time                  `json:"published"`
-		Expires   time.Time                  `json:"expires"`
-		Facts     map[string]json.RawMessage `json:"facts"`
-		Baseline  *[]json.RawMessage         `json:"baseline"`
-		Product   string                     `json:"product"`
-		Requires  []string                   `json:"requires"`
-		Releases  []json.RawMessage          `json:"releases"`
-		Rules     []json.RawMessage          `json:"rules"`
-		Format    int                        `json:"format"`
-		Serial    uint64                     `json:"serial"`
+		Published  time.Time                  `json:"published"`
+		Expires    time.Time                  `json:"expires"`
+		Sources    []MirrorSource             `json:"sources"`
+		Generation uint64                     `json:"generation"`
+		Facts      map[string]json.RawMessage `json:"facts"`
+		Baseline   *[]json.RawMessage         `json:"baseline"`
+		Product    string                     `json:"product"`
+		Requires   []string                   `json:"requires"`
+		Releases   []json.RawMessage          `json:"releases"`
+		Rules      []json.RawMessage          `json:"rules"`
+		Format     int                        `json:"format"`
+		Serial     uint64                     `json:"serial"`
 	}
 	if err := json.Unmarshal(payload, &w); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrMalformedManifest, err)
 	}
 	m := &Manifest{
 		Published: w.Published, Expires: w.Expires, Product: w.Product,
-		Requires: w.Requires, Format: w.Format, Serial: w.Serial,
+		Sources: w.Sources, Generation: w.Generation, Requires: w.Requires, Format: w.Format, Serial: w.Serial,
 	}
 	for name, raw := range w.Facts {
 		var f Fact
@@ -640,6 +674,8 @@ func (m *Manifest) validateCore() error {
 		return fmt.Errorf("%w: no format", ErrMalformedManifest)
 	case m.Format != ManifestFormat:
 		return fmt.Errorf("%w: format %d", ErrUnsupportedManifest, m.Format)
+	case m.Generation > maxSerial:
+		return fmt.Errorf("%w: generation out of range", ErrMalformedManifest)
 	case m.Serial == 0 || m.Serial > maxSerial:
 		return fmt.Errorf("%w: serial %d out of range", ErrMalformedManifest, m.Serial)
 	case m.Product == "":
@@ -653,9 +689,20 @@ func (m *Manifest) validateCore() error {
 	case m.Baseline == nil:
 		return fmt.Errorf("%w: no baseline", ErrMalformedManifest)
 	}
+	if err := m.checkSources(); err != nil {
+		return err
+	}
 	versions := make([]Version, 0, len(m.Releases))
 	for i := range m.Releases {
 		r := &m.Releases[i]
+		if r.Rollout != nil && (r.Rollout.Percent < 0 || r.Rollout.Percent > 100) {
+			return fmt.Errorf("%w: invalid rollout percentage", ErrMalformedManifest)
+		}
+		if r.MinPeerVersion != "" {
+			if _, err := ParseVersion(r.MinPeerVersion); err != nil {
+				return fmt.Errorf("%w: minimum peer version: %w", ErrMalformedManifest, err)
+			}
+		}
 		v, err := ParseVersion(r.Version)
 		if err != nil {
 			return fmt.Errorf("%w: release %q: %w", ErrMalformedManifest, r.Version, err)
@@ -687,13 +734,8 @@ func (m *Manifest) validate() error {
 	}
 	for i := range m.Releases {
 		r := &m.Releases[i]
-		for j := range r.Artifacts {
-			if err := r.Artifacts[j].validate(); err != nil {
-				return err
-			}
-		}
-		if r.Rollout != nil && (r.Rollout.Percent < 0 || r.Rollout.Percent > 100) {
-			return fmt.Errorf("%w: release %s: rollout percent %d", ErrMalformedManifest, r.Version, r.Rollout.Percent)
+		if err := r.CheckArtifacts(); err != nil {
+			return err
 		}
 	}
 	for name := range m.Facts {

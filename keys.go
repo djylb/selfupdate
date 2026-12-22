@@ -51,10 +51,14 @@ type TrustedKey struct {
 
 // Trust is a signature policy.
 //
-// The zero value trusts nobody and rejects everything. To rotate keys,
-// ship a release that trusts both the old and the new key, sign with both
-// for a while, then drop the old key (or let its NotAfter pass).
+// The zero value trusts nobody and rejects everything. For recovery with
+// an offline key, see [SignRotation] and [Resolver.Rotate].
 type Trust struct {
+	// RecoveryKey enables two-key recovery. Configure exactly one release
+	// key in Keys and keep the distinct recovery private key offline.
+	RecoveryKey ed25519.PublicKey
+	// Generation pins the initial manifest generation. Zero is the original.
+	Generation uint64
 	// Keys lists the trusted public keys.
 	Keys []TrustedKey
 	// Threshold is the number of distinct trusted keys that must have
@@ -148,6 +152,15 @@ func sign(context string, msg []byte, keys []ed25519.PrivateKey) ([]Signature, e
 func (t Trust) verify(context string, msg []byte, sigs []Signature, now time.Time) ([]string, error) {
 	if t.InsecureSkipSignature {
 		return nil, nil
+	}
+	if t.Threshold < 0 {
+		return nil, ErrBadTrust
+	}
+	if t.RecoveryKey != nil {
+		if err := t.checkRecovery(); err != nil {
+			return nil, err
+		}
+		t.Keys = append(slices.Clone(t.Keys), TrustedKey{Public: t.RecoveryKey})
 	}
 	if len(t.Keys) == 0 {
 		return nil, ErrNoTrustedKeys

@@ -51,6 +51,14 @@ func TestSignAndVerify(t *testing.T) {
 	if err := run(add, nil, &out); err == nil {
 		t.Fatal("same artifact added twice")
 	}
+	args := []string{"artifact", "-name", "app", "-package", "apk", "-format", "raw", "-into", manifest, "-version", "1.0.0", "-attrs"}
+	identity := `{"application_id":"test.app","version_code":1,"certificate_sha256":"` + zero64 + `"}`
+	if err := run(append(args, strings.Replace(identity, "version_code", "version_cod", 1), bin), nil, &out); err == nil {
+		t.Fatal("misspelled package identity accepted")
+	}
+	if err := run(append(args, identity, bin), nil, &out); err != nil {
+		t.Fatal(err)
+	}
 	signed := filepath.Join(dir, "signed.json")
 	if err := run([]string{"sign", "-key", keyFile, "-in", manifest, "-out", signed}, nil, &out); err != nil {
 		t.Fatal(err)
@@ -213,7 +221,9 @@ func TestCheckArtifacts(t *testing.T) {
 			Releases: []selfupdate.Release{{Version: "1.0.0", Artifacts: as}},
 		}
 	}
-	mixed := manifest(artifact("app", local), artifact(srv.URL+"/app", remote))
+	other := artifact(srv.URL+"/app", remote)
+	other.Name = "remote"
+	mixed := manifest(artifact("app", local), other)
 	if err := checkArtifacts(ctx, dir, true, mixed); err != nil {
 		t.Errorf("mixed manifest: %v", err)
 	}

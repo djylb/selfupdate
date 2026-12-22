@@ -135,6 +135,8 @@ func artifact(args []string, _ io.Reader, stdout io.Writer) error {
 	var a selfupdate.Artifact
 	var format selfupdate.Format
 	var members stringList
+	kind := flags.String("package", "", "package type, such as msi or apk")
+	attrs := flags.String("attrs", "", "package identity as a JSON object")
 	flags.StringVar(&a.Name, "name", "", "logical artifact name (required)")
 	flags.StringVar(&a.OS, "os", "", "GOOS, empty for any")
 	flags.StringVar(&a.Arch, "arch", "", "GOARCH, empty for any")
@@ -165,6 +167,14 @@ func artifact(args []string, _ io.Reader, stdout io.Writer) error {
 		return fmt.Errorf("artifact: -format %v, but the name %s implies %v", format, file, implied)
 	}
 	a.Format = format
+	a.Kind = selfupdate.ArtifactKind(*kind)
+	if *attrs != "" {
+		identity, err := selfupdate.DecodePackageAttrs([]byte(*attrs))
+		if err != nil {
+			return err
+		}
+		a.Attrs = identity
+	}
 	if a.URL == "" {
 		a.URL = filepath.Base(file)
 	}
@@ -247,13 +257,10 @@ func addToManifest(path, version, channel, notes string, provides []string, a se
 	if len(provides) > 0 {
 		r.Provides = provides
 	}
-	overlaps := func(x, y string) bool { return x == "" || y == "" || x == y }
-	for _, o := range r.Artifacts {
-		if o.Name == a.Name && o.Format == a.Format && o.Variant == a.Variant && overlaps(o.OS, a.OS) && overlaps(o.Arch, a.Arch) {
-			return fmt.Errorf("artifact: release %s already has a %v artifact %s for %s/%s", r.Version, o.Format, o.Name, o.OS, o.Arch)
-		}
-	}
 	r.Artifacts = append(r.Artifacts, a)
+	if err = r.CheckArtifacts(); err != nil {
+		return err
+	}
 	out, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return err
@@ -448,7 +455,11 @@ func revert(args []string, stdin io.Reader, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	old.Serial = max(old.Serial, cur.Serial)
+	if old.Generation != cur.Generation {
+		old.Generation, old.Serial = cur.Generation, cur.Serial
+	} else {
+		old.Serial = max(old.Serial, cur.Serial)
+	}
 	b, err := json.MarshalIndent(old, "", "  ")
 	if err != nil {
 		return err
@@ -460,6 +471,7 @@ func verify(args []string, stdin io.Reader, stdout io.Writer) error {
 	flags := flag.NewFlagSet("verify", flag.ContinueOnError)
 	var pubs stringList
 	flags.Var(&pubs, "pub", "trusted public key (repeatable)")
+	generation := flags.Uint64("generation", 0, "expected key generation")
 	in := flags.String("in", "-", "signed manifest")
 	dist := flags.String("dist", "", "directory to check the artifacts with relative URLs against")
 	fetch := flags.Bool("fetch", false, "download and check the artifacts with absolute http(s) URLs")
@@ -475,6 +487,7 @@ func verify(args []string, stdin io.Reader, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	t.Generation = *generation
 	opened, err := selfupdate.OpenManifest(data, t, time.Now())
 	if err != nil {
 		return err

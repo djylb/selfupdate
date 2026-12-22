@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -155,5 +156,218 @@ func TestHTTPArtifactURLs(t *testing.T) {
 	src := &HTTPSource{URL: "https://releases.example/app/manifest.json"}
 	if got := src.ArtifactURLs(Artifact{URL: "app.bin"}); !slices.Equal(got, []string{"https://releases.example/app/app.bin"}) {
 		t.Fatalf("artifact URLs = %v", got)
+	}
+}
+
+// rendezvousSource waits until every source has entered Fetch.
+type rendezvousSource struct {
+	memSource
+	group *sync.WaitGroup
+}
+
+func (s rendezvousSource) Fetch(ctx context.Context) ([]byte, error) {
+	s.group.Done()
+	s.group.Wait()
+	return s.memSource.Fetch(ctx)
+}
+
+func TestHighestVerifiedManifest(t *testing.T) {
+	key := newTestKey(t)
+	clock := timeshim.NewFake(testNow)
+	m := sampleManifest()
+	old := memSource{doc: mustSign(t, m, key)}
+	m.Serial = 9
+	fresh := memSource{doc: mustSign(t, m, key)}
+	m.Serial = 10
+	fake := memSource{doc: mustSign(t, m, newTestKey(t))}
+	m.Expires = testNow
+	expired := memSource{doc: mustSign(t, m, key)}
+	var group sync.WaitGroup
+	group.Add(2)
+	cfg := ResolverConfig{Clock: clock, Product: "app", Trust: key.trust(), Sources: []Source{
+		rendezvousSource{memSource: old, group: &group}, resolverSource{fetchErr: io.EOF}, expired, fake, rendezvousSource{memSource: fresh, group: &group},
+	}}
+	r, err := NewResolver(cfg)
+	must(t, err)
+	ctx := t.Context()
+	got, err := r.Exact(ctx, "1.2.0", Platform{}, "")
+	must(t, err)
+	if got.Serial != 9 {
+		t.Fatalf("selected serial %d", got.Serial)
+	}
+	cfg.Sources = []Source{old, fresh}
+	u := Updater{Clock: clock, Product: "app", Current: "1.0.0", Trust: key.trust(), Sources: cfg.Sources, State: testFileState(t, filepath.Join(t.TempDir(), "state")), Journal: testDisk(t, filepath.Join(t.TempDir(), "journal"))}
+	var serials []uint64
+	u.OnManifest = func(_ context.Context, o *Opened) error { serials = append(serials, o.Manifest.Serial); return nil }
+	_, err = u.Check(ctx)
+	must(t, err)
+	if !slices.Equal(serials, []uint64{9}) {
+		t.Fatalf("callbacks %v", serials)
+	}
+	m = sampleManifest()
+	m.Serial = 9
+	m.Releases[0].Notes = "different"
+	cfg.Sources = []Source{fresh, memSource{doc: mustSign(t, m, key)}}
+	conflict, err := NewResolver(cfg)
+	must(t, err)
+	if _, err = conflict.Exact(ctx, "1.2.0", Platform{}, ""); !errors.Is(err, ErrStaleManifest) {
+		t.Fatalf("conflicting serial: %v", err)
+	}
+	// The same resolver remembers the winner even with no State supplied.
+	r.config.Sources = []Source{old}
+	if _, err = r.Exact(ctx, "1.2.0", Platform{}, ""); !errors.Is(err, ErrStaleManifest) {
+		t.Fatalf("replay: %v", err)
+	}
+	clock.Advance(24 * time.Hour)
+	if _, err = got.Download(ctx, filepath.Join(t.TempDir(), "file"), DownloadOptions{}); !errors.Is(err, ErrExpiredManifest) {
+		t.Fatalf("expired download: %v", err)
+	}
+}
+
+type resumeMirror struct {
+	memSource
+	offset int64
+}
+
+func (s *resumeMirror) Open(ctx context.Context, a Artifact, offset int64) (io.ReadCloser, int64, error) {
+	s.offset = offset
+	return s.memSource.Open(ctx, a, offset)
+}
+
+func TestPackageMirrorResume(t *testing.T) {
+	key := newTestKey(t)
+	m := packageManifest()
+	a := m.Releases[0].Artifacts[0]
+	src := memSource{doc: mustSign(t, m, key), data: map[string][]byte{a.URL: []byte("pac")}}
+	mirror := &resumeMirror{memSource: memSource{data: map[string][]byte{a.URL: []byte("package")}}}
+	r, err := NewResolver(ResolverConfig{Product: "app", Clock: timeshim.NewFake(testNow), Trust: key.trust(), Sources: []Source{src},
+		Mirror: func(source MirrorSource, ref MirrorRef) Source {
+			if source != m.Sources[0] || ref != a.Mirror["cache"] {
+				t.Fatal("wrong mirror")
+			}
+			return mirror
+		}})
+	must(t, err)
+	ctx := t.Context()
+	p := Platform{OS: a.OS, Arch: a.Arch, Kind: KindAPK}
+	res, err := r.Upgrade(ctx, Query{Current: "1.0.0", Grants: []string{"channel:stable", GrantRollout}}, p)
+	must(t, err)
+	res.Artifact.Attrs.VersionCode = 1
+	res.Artifact.SHA256 = zero64
+	res.Artifact.Mirror["cache"] = MirrorRef{}
+	dst := filepath.Join(t.TempDir(), "output")
+	pkg, err := res.DownloadPackage(ctx, dst, DownloadOptions{})
+	must(t, err)
+	body, err := io.ReadAll(pkg.File)
+	must(t, err)
+	must(t, pkg.File.Close())
+	if mirror.offset != 3 || string(body) != "package" || pkg.Kind != KindAPK || pkg.Attrs != a.Attrs {
+		t.Fatalf("download %+v at %d: %q", pkg, mirror.offset, body)
+	}
+	src.data[a.URL] = []byte("corrupt")
+	mirror.data[a.URL] = []byte("another")
+	if _, err = res.DownloadPackage(ctx, dst+"2", DownloadOptions{}); !errors.Is(err, ErrDigestMismatch) {
+		t.Fatalf("corrupt: %v", err)
+	}
+}
+
+func TestColdRecovery(t *testing.T) {
+	old, cold, next := newTestKey(t), newTestKey(t), newTestKey(t)
+	trust := old.trust()
+	trust.RecoveryKey = cold.pub
+	clock := timeshim.NewFake(testNow)
+	m := sampleManifest()
+	m.Serial = maxSerial
+	src := &memSource{doc: mustSign(t, m, old)}
+	statePath := filepath.Join(t.TempDir(), "state")
+	cfg := ResolverConfig{Product: m.Product, Trust: trust, Sources: []Source{src}, State: testFileState(t, statePath), Clock: clock}
+	r, err := NewResolver(cfg)
+	must(t, err)
+	ctx := t.Context()
+	resolveCurrent := func() (*Resolution, error) { return r.Exact(ctx, "1.2.0", Platform{}, "") }
+	cached, err := resolveCurrent()
+	must(t, err)
+	statement := KeyRotation{Product: m.Product, Generation: 1, Expires: testNow.Add(time.Hour), ReleaseKey: FormatPublicKey(next.pub)}
+	forged, err := SignRotation(statement, old.priv)
+	must(t, err)
+	if err = r.Rotate(ctx, forged); !errors.Is(err, ErrUnsigned) {
+		t.Fatalf("compromised release key: %v", err)
+	}
+	wrong := statement
+	wrong.Product = "other"
+	data, err := SignRotation(wrong, cold.priv)
+	must(t, err)
+	if err = r.Rotate(ctx, data); !errors.Is(err, ErrWrongProduct) {
+		t.Fatalf("wrong product: %v", err)
+	}
+	if err = r.Rotate(ctx, mustSign(t, m, cold)); !errors.Is(err, ErrUnsigned) {
+		t.Fatalf("cross-context: %v", err)
+	}
+	data, err = SignRotation(statement, cold.priv)
+	must(t, err)
+	must(t, r.Rotate(ctx, data))
+	if err = r.Rotate(ctx, data); !errors.Is(err, ErrStaleManifest) {
+		t.Fatalf("replayed recovery: %v", err)
+	}
+	if _, err = cached.Download(ctx, filepath.Join(t.TempDir(), "output"), DownloadOptions{}); !errors.Is(err, ErrStaleManifest) {
+		t.Fatalf("cached: %v", err)
+	}
+	clock.Advance(time.Hour)
+	cfg.State = testFileState(t, statePath)
+	r, err = NewResolver(cfg)
+	must(t, err)
+	if err = r.Rotate(ctx, data); !errors.Is(err, ErrExpiredManifest) {
+		t.Fatalf("expired rotation: %v", err)
+	}
+	if _, err = resolveCurrent(); !errors.Is(err, ErrUnsigned) {
+		t.Fatalf("revoked after restart: %v", err)
+	}
+	m.Generation = 1
+	src.doc = mustSign(t, m, old)
+	if _, err = resolveCurrent(); !errors.Is(err, ErrUnsigned) {
+		t.Fatalf("new forgery: %v", err)
+	}
+	m.Serial = 1
+	for _, signer := range []testKey{next, cold} {
+		src.doc = mustSign(t, m, signer)
+		_, err = resolveCurrent()
+		must(t, err)
+	}
+	src.doc = mustSign(t, sampleManifest(), cold)
+	if _, err = resolveCurrent(); !errors.Is(err, ErrStaleManifest) {
+		t.Fatalf("cold replay: %v", err)
+	}
+}
+
+func TestUpdaterRecovery(t *testing.T) {
+	ctx := t.Context()
+	m := manifestOf("app", dataRel("2.0.0"))
+	dir := t.TempDir()
+	u := memUpdater(t, dir, m, "1.0.0")
+	cold, next := newTestKey(t), newTestKey(t)
+	u.Trust.RecoveryKey = cold.pub
+	old := check(t, u)
+	data, err := SignRotation(KeyRotation{Product: "app", Generation: 1, Expires: testNow.Add(time.Hour), ReleaseKey: FormatPublicKey(next.pub)}, cold.priv)
+	must(t, err)
+	must(t, u.Rotate(ctx, data))
+	if err = u.Apply(ctx, old, Operation{}); !errors.Is(err, ErrStaleManifest) {
+		t.Fatalf("revoked plan: %v", err)
+	}
+	if _, err = u.Check(ctx); !errors.Is(err, ErrUnsigned) {
+		t.Fatalf("old manifest: %v", err)
+	}
+	m.Generation = 1
+	u.Sources = []Source{memSource{doc: mustSign(t, m, next), data: memData(m)}}
+	current := check(t, u)
+	if !slices.Equal(current.KeyIDs, []string{KeyID(next.pub)}) {
+		t.Fatalf("new signers: %v", current.KeyIDs)
+	}
+	m.Serial++
+	u.Sources = []Source{memSource{doc: mustSign(t, m, next), data: memData(m)}}
+	u.State = readOnlyState{u.State}
+	plan, err := u.Check(ctx)
+	must(t, err)
+	if len(plan.Warnings) == 0 || plan.Candidate != nil {
+		t.Fatal("offered update without saving serial")
 	}
 }

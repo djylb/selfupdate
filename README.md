@@ -16,7 +16,8 @@ go get github.com/djylb/selfupdate
   enough — and resumes downloads with range requests. `DirSource` reads
   them from a local directory, such as a mounted drive, for offline and
   air-gapped updates. Implement `Source` for anything else (an API, object
-  storage, a peer); nothing it returns is trusted before it is verified.
+  storage, a peer). Resolvers query the sources concurrently and use the
+  highest valid serial. Every download is verified against the winning manifest.
 - **Signatures.** Manifests are signed with Ed25519. Clients trust a list of
   keys (identified by key IDs), may require several signatures, and may give
   a key an end of validity to retire it during rotation. Detached
@@ -58,7 +59,7 @@ go get github.com/djylb/selfupdate
 ## Threat model
 
 The update channel is assumed hostile: the server, the network, mirrors and
-caches may serve anything. The signing key is the only root of trust.
+caches may serve anything. The configured public keys are the roots of trust.
 
 | Threat | Defence |
 | --- | --- |
@@ -66,10 +67,10 @@ caches may serve anything. The signing key is the only root of trust.
 | Forged manifest | Ed25519 signature over the exact payload bytes, with a context prefix; unsigned manifests are rejected unless `Trust.InsecureSkipSignature` is set. |
 | Hash and package from the same place | Digests come only from the signed manifest, never from a file next to the artifact, unless the caller opts in to digest-only trust (`DownloadOptions.DigestOnly`, see [Release sites](#release-sites)). |
 | Rollback to an old, vulnerable release | Going back needs a grant the client gives (`downgrade:any`, or `downgrade:offered` for one the manifest offers); `Update` never does it by itself. |
-| Replay of an old signed manifest (freeze) | Every manifest has an expiry and a serial that only grows; the `State` keeps the highest seen, `MinSerial` covers a lost state. |
+| Replay of an old signed manifest (freeze) | Every manifest expires. `State` remembers the highest serial and its payload hash in the current key generation. `MinSerial` sets a floor for the configured generation. |
 | Ambiguous signed JSON | Duplicate keys, trailing data, repeated versions and repeated rule ids are rejected. Unknown fields are ignored by clients and refused by publishers, so a misspelt field is caught before signing. |
 | Manifest of one product applied to another | The manifest names its product and the client checks it. |
-| Compromised or retired key | Keys are listed explicitly; remove one or let its `NotAfter` pass. `Threshold` can demand several signers. |
+| Compromised or retired key | Use an offline recovery key to revoke a release key. General signature policies also support `NotAfter` and `Threshold`. |
 | Archive path traversal ("zip slip"), links | `Extract` takes output paths from the caller only; `ExtractDir` and `DirSource` check every name with `filepath.Localize` and refuse links and devices. |
 | Decompression bombs | Per-file, total and entry-count limits. |
 | Remote party forcing an update | `Authorize` hook, channels, rules that need grants. |
@@ -125,18 +126,17 @@ JSON form of `Manifest`, and `sign` refuses unknown fields and lint errors:
 `sign` sets the publication time to now, the expiry to now plus `-expires` and
 the serial to one above its input; re-sign before the manifest expires, even
 without a new release
-(`verify -out manifest.json` writes the verified manifest, ready to be signed again). To rotate keys, release a
-version trusting both keys, sign with both for a while, then sign with the
-new key only. `SignManifest` signs from Go without the checks of `lint`, so run `Manifest.Lint` first; `sign-file` and
+(`verify -out manifest.json` writes the verified manifest, ready to be signed again).
+See [Key recovery](#key-recovery) for revocation. `SignManifest` signs from Go without the checks of `lint`, so run `Manifest.Lint` first; `sign-file` and
 `verify-file` handle detached signatures. Keep one manifest for the product at
 a fixed address, listing every maintenance line, and do not put a pre-release
-outside a channel: everyone would see it. Serials never go down, so to go back
+outside a channel: everyone would see it. Serials grow within each key generation. To go back
 to an older manifest run `selfupdate revert -from old.json -in manifest.json`
 and sign the result.
 
 ## Resolve releases
 
-Configure a `Resolver` with your ordered signed index sources, product name
+Configure a `Resolver` with your signed index sources, product name
 and signature policy. Call `Exact` with a version and a `Platform` for a new
 installation, or `Upgrade` with the current version and policy in a `Query`.
 Set `Platform.Variant` for variant-specific artifacts, and select an image
@@ -153,6 +153,155 @@ Upload every referenced artifact before publishing the signed index. Call
 `VerifyPublished` with a source that can open the uploaded artifacts, then
 sign and publish the index. For image artifacts, the source opens the
 registry manifest by its repository and digest.
+
+### Sources and freshness
+
+Give `ResolverConfig.State` a separate `FileState` path per product to keep
+replay protection and revocations across restarts. The default state lives
+only as long as the resolver. `Updater` uses persistent state by default.
+Keep that file protected and back it up. A missing file starts from the
+compiled trust policy. A damaged file stops the check.
+
+All `Source.Fetch` calls finish before selection. Set deadlines on the
+transports and honor context cancellation in custom sources. A source can
+use an existing session. Return the signed envelope bytes from `Fetch` and
+serve the requested artifact from `Open`, reporting the actual starting
+offset. An unavailable source, a bad signature, a wrong product or an
+expired document cannot win. The greatest eligible serial wins. Identical
+ties use configuration order. Different payloads at that serial fail with
+`ErrStaleManifest`. A repeated serial must also match the saved hash.
+The winner advances state even if it contains no suitable release.
+When the updater cannot save the serial it reports a warning and
+withholds the candidate.
+`OnManifest` runs once for the winner.
+
+The winning source gets the first download attempt, followed by the
+remaining sources in configuration order and then signed mirrors.
+A partial download can continue on another source. A wrong digest
+discards the bytes. Reuse the same caller-chosen destination for retries.
+A resolution checks freshness again before and after download.
+
+### Packages and mirrors
+
+Set `Platform.Kind` explicitly for packages. The empty kind matches only
+files and archives. `Updater` handles replacement files and archives.
+For packages use `Resolver.Upgrade` or `Resolver.Exact` and keep the
+returned file open through the platform checks.
+
+```go
+r, err := selfupdate.NewResolver(selfupdate.ResolverConfig{
+    Product: "app", Sources: sources, Trust: trust,
+    State: selfupdate.FileState(statePath),
+    Mirror: func(src selfupdate.MirrorSource, ref selfupdate.MirrorRef) selfupdate.Source {
+        if src.ID != "cache" { return nil }
+        return &selfupdate.HTTPSource{Client: client,
+            Base: baseURL + "/" + src.Repository + "@" + ref.Commit + "/"}
+    },
+})
+if err != nil { return err }
+res, err := r.Upgrade(ctx, selfupdate.Query{
+    Current: version, Grants: []string{"channel:stable"}, InstallID: installID,
+}, selfupdate.Platform{OS: "android", Arch: "arm64", Kind: selfupdate.KindAPK})
+if err != nil { return err }
+if min := res.Release.MinPeerVersion; min != "" {
+    order, err := selfupdate.CompareVersions(peerVersion, min)
+    if err != nil { return err }
+    if order < 0 { return errors.New("peer upgrade required") }
+}
+pkg, err := res.DownloadPackage(ctx, destination, selfupdate.DownloadOptions{})
+if err != nil { return err }
+defer pkg.File.Close()
+return checkPlatformIdentity(pkg.File, pkg.Attrs)
+```
+
+Here `baseURL` is a caller-approved mirror base and the artifact URL is
+a relative file name. For absolute URLs or another layout, implement
+`Source.Open` to map the artifact to the bound repository and revision.
+Only the signed manifest can supply locations to `Mirror`. Omit the
+callback to use configured sources alone. Only referenced mirrors are
+tried. A later manifest can change the repository and commit.
+
+Format 1 accepts these additional fields. This excerpt shows the
+publisher input for a package. Supply the actual file size and both
+SHA-256 values before signing.
+
+```jsonc
+{
+  "sources": [{"id": "cache", "repository": "owner/files"}],
+  "releases": [{
+    "version": "2.0.0", "min_peer_version": "1.5.0",
+    "channels": ["stable"], "rollout": {"percent": 25, "paused": false},
+    "artifacts": [{
+      "name": "app", "os": "android", "arch": "arm64",
+      "package": "apk", "format": "raw", "url": "app.apk",
+      "size": 1234, "sha256": "<file digest>",
+      "attrs": {"application_id": "test.app", "version_code": 7,
+                "certificate_sha256": "<certificate digest>",
+                "min_sdk": 21, "abi": "arm64-v8a"},
+      "mirror": {"cache": {"commit": "<full commit ID>"}}
+    }]
+  }]
+}
+```
+
+- A release has one artifact per name, OS, architecture, variant and kind.
+  Use `artifact -package apk -format raw -attrs '<JSON object>'` or write
+  the fields directly. `package` accepts lowercase names such as `msi`,
+  `pkg`, `deb`, `rpm` and `apk`. Packages use `raw` or `gz` and require a
+  positive size and SHA-256. For `gz` the pins cover the compressed file.
+- For APK supply the application ID, positive version code and certificate
+  SHA-256. For MSI supply `signer_subject` and `certificate_sha256`.
+  For PKG supply `team_id`. Digests use lowercase hex. The caller checks
+  the actual platform signature, installed identity and version policy
+  before installation. `DownloadPackage` returns the signed expectations
+  and verifies the file bytes. It never runs an installer.
+- `min_peer_version` is a semantic version for caller policy. Channels
+  and rollout apply to `Upgrade`. `Exact` is a direct lookup. Use `requires`
+  for capabilities a client must understand.
+- `sources` is ordered by preference. A `mirror` entry refers to its ID
+  and pins a full 40- or 64-digit lowercase hexadecimal commit ID.
+- Publication with `DecodeManifest` and the signing command rejects unknown
+  fields, including nested attributes. `OpenManifest` verifies the exact
+  payload bytes before ignoring unknown fields. Duplicate keys are errors.
+  New readers infer ordinary kinds in older documents. Publishers keep the
+  numeric `kind` encoding for images and add `selfupdate:package` to each
+  package's `requires` so older readers skip it safely. Preserve the
+  original signed envelope when relaying a manifest.
+
+## Key recovery
+
+Configure one ordinary key and a separate offline Ed25519 key.
+
+```go
+trust := selfupdate.Trust{
+    Keys: []selfupdate.TrustedKey{{Public: releasePublic}},
+    RecoveryKey: recoveryPublic,
+}
+```
+
+Either key can sign a manifest. Only the offline key can authorize a
+replacement. To recover, generate a fresh release key and sign a separate
+statement offline with `SignRotation(KeyRotation{Product: product,
+Generation: nextGeneration, ReleaseKey: FormatPublicKey(newPublic),
+Expires: deadline}, recoveryPrivate)`. Deliver the resulting bytes to
+`Resolver.Rotate` or `Updater.Rotate` before resolving the next release.
+The statement has its own signature context. It names the product,
+recovery key ID, new release key, expiry and a strictly higher generation.
+
+Acceptance atomically stores the new authority and resets the serial
+sequence. Publish with that `generation` and a positive serial. Even a
+compromised signer that exhausted the original serial range cannot block
+this step. The old key immediately loses authority in that state. Old
+manifests, including those signed by the offline key, carry the previous
+generation and are rejected. Statement expiry never restores a revoked
+key. Clients that have yet to receive the statement still trust the old
+key. A compromised signer can publish malicious software during this window.
+
+Start at generation zero (omitted). Ship the new public key and
+`Trust.Generation` in subsequent builds. Use `verify -generation N` for
+that generation. For manual verification load `State` and call
+`StateData.EffectiveTrust` before `OpenManifest`. The latter alone has no
+persistent memory. Protect the state and the recovery key independently.
 
 ## Upgrade paths
 
@@ -343,7 +492,7 @@ step:
 
 ```go
 rules := &selfupdate.Updater{
-	Source: src, Trust: trust,
+	Sources: []selfupdate.Source{src}, Trust: trust,
 	Product: "rules", Current: currentRulesVersion,
 	Files:   []selfupdate.File{{Target: "/var/lib/app/rules.db"}},
 	Journal: selfupdate.JournalFor("/var/lib/app/rules.db"),

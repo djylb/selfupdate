@@ -201,7 +201,7 @@ func (m *Manifest) simPlatforms() []simPlatform {
 		if c := strings.Compare(a.os+"/"+a.arch+"/"+a.name+"/"+a.variant, b.os+"/"+b.arch+"/"+b.name+"/"+b.variant); c != 0 {
 			return c
 		}
-		return int(a.kind - b.kind)
+		return strings.Compare(string(a.kind), string(b.kind))
 	})
 	return out
 }
@@ -499,7 +499,7 @@ func (m *Manifest) lintReleases(add lintAdd) {
 		for j := range r.Artifacts {
 			a := &r.Artifacts[j]
 			for _, o := range r.Artifacts[:j] {
-				if o.Name == a.Name && o.Variant == a.Variant && overlaps(o.OS, a.OS) && overlaps(o.Arch, a.Arch) && len(o.Requires) == 0 && o.Format == a.Format {
+				if o.Kind == a.Kind && o.Name == a.Name && o.Variant == a.Variant && overlaps(o.OS, a.OS) && overlaps(o.Arch, a.Arch) && len(o.Requires) == 0 && o.Format == a.Format {
 					add(LintWarn, "shadowed", "release %s: artifact %s is never chosen", r.Version, a.URL)
 				}
 			}
@@ -512,9 +512,12 @@ func (m *Manifest) lintPrevious(add lintAdd, o LintOptions) {
 	if p == nil {
 		return
 	}
-	if m.Serial <= p.Serial {
+	switch {
+	case m.Generation < p.Generation:
+		add(LintError, "generation", "key generation %d is older than %d", m.Generation, p.Generation)
+	case m.Generation == p.Generation && m.Serial <= p.Serial:
 		add(LintError, "serial", "serial %d does not grow from %d", m.Serial, p.Serial)
-	} else if m.Serial-p.Serial > serialJumpAdvice {
+	case m.Generation == p.Generation && m.Serial-p.Serial > serialJumpAdvice:
 		add(LintWarn, "serial-jump", "serial jumps from %d to %d", p.Serial, m.Serial)
 	}
 	old := map[string]*Rule{}
