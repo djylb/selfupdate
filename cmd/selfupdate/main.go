@@ -29,7 +29,7 @@
 // manifest file, creating the release if needed. Given -dist or -fetch,
 // verify checks the size and digests of every artifact: relative URLs
 // against the files below the -dist directory, absolute http and https
-// URLs by downloading them with -fetch. An artifact neither flag covers
+// URLs and mirrors by downloading them with -fetch. An artifact neither flag covers
 // is an error, so a pass covers the whole manifest. verify -out writes the
 // verified manifest to a file that sign accepts, to renew it. Every output file is
 // replaced atomically.
@@ -512,7 +512,7 @@ func verify(args []string, stdin io.Reader, stdout io.Writer) error {
 	generation := flags.Uint64("generation", 0, "expected key generation")
 	in := flags.String("in", "-", "signed manifest")
 	dist := flags.String("dist", "", "directory to check the artifacts with relative URLs against")
-	fetch := flags.Bool("fetch", false, "download and check the artifacts with absolute http(s) URLs")
+	fetch := flags.Bool("fetch", false, "download and check the artifacts with absolute http(s) URLs and all mirrors")
 	out := flags.String("out", "", "file to write the verified manifest to, ready to sign again; default standard output")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -565,12 +565,20 @@ func checkArtifacts(ctx context.Context, dir string, fetch bool, m *selfupdate.M
 			case !absoluteURL(a.URL) && dir == "":
 				unchecked = append(unchecked, r.Version+" "+a.URL+" (needs -dist)")
 			}
+			if !fetch {
+				for _, mirror := range a.Mirrors {
+					unchecked = append(unchecked, r.Version+" "+mirror.URL+" (needs -fetch)")
+				}
+			}
 		}
 	}
 	if len(unchecked) > 0 {
 		return fmt.Errorf("verify: unchecked artifacts:\n  %s", strings.Join(unchecked, "\n  "))
 	}
-	return selfupdate.VerifyPublished(ctx, m, artifactSources{DirSource: &selfupdate.DirSource{Dir: dir}})
+	if err := selfupdate.VerifyPublished(ctx, m, artifactSources{DirSource: &selfupdate.DirSource{Dir: dir}}); err != nil {
+		return err
+	}
+	return selfupdate.VerifyMirrors(ctx, m, nil)
 }
 
 type artifactSources struct {

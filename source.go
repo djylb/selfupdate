@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -237,57 +238,113 @@ func (s *HTTPSource) ArtifactURLs(a Artifact) []string {
 	return []string{loc}
 }
 
-// RepositoryMirror binds one signed source ID to a caller-approved HTTP
-// base. It requests base/repository@commit/filename, even for absolute
-// artifact URLs. No origin, directory, query or fragment is forwarded.
-func RepositoryMirror(id, base string, client *http.Client) MirrorFunc {
-	return func(source MirrorSource, ref MirrorRef) Source {
-		if id != source.ID {
-			return nil
-		}
-		return &repositorySource{base: base, revision: source.Repository + "@" + ref.Commit, client: client}
-	}
+// Source returns the mirror as a source of its artifact. It has no manifest.
+// A nil client means [http.DefaultClient].
+func (m Mirror) Source(client *http.Client) Source { return &mirrorSource{client: client, mirror: m} }
+
+type mirrorSource struct {
+	client *http.Client
+	mirror Mirror
 }
 
-type repositorySource struct {
-	client         *http.Client
-	base, revision string
-}
+func (*mirrorSource) Fetch(context.Context) ([]byte, error) { return nil, errors.ErrUnsupported }
 
-func (*repositorySource) Fetch(context.Context) ([]byte, error) { return nil, errors.ErrUnsupported }
-
-func (s *repositorySource) location(a Artifact) (string, error) {
-	base, err := url.Parse(s.base)
-	if err != nil || base.Host == "" || (base.Scheme != "https" && base.Scheme != "http") || base.User != nil || base.RawQuery != "" || base.Fragment != "" {
-		return "", fmt.Errorf("%w: invalid repository mirror base", ErrInvalid)
-	}
-	origin, err := url.Parse(a.URL)
-	if err != nil {
-		return "", fmt.Errorf("%w: artifact URL: %w", ErrMalformedManifest, err)
-	}
-	path := origin.EscapedPath()
-	name, err := url.PathUnescape(path[strings.LastIndexByte(path, '/')+1:])
-	if err != nil || name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
-		return "", fmt.Errorf("%w: invalid artifact file name", ErrMalformedManifest)
-	}
-	base.Path = strings.TrimSuffix(base.Path, "/") + "/" + s.revision + "/" + name
-	base.RawPath = ""
-	return base.String(), nil
-}
-
-func (s *repositorySource) ArtifactURLs(a Artifact) []string {
-	loc, err := s.location(a)
-	if err != nil {
+// ArtifactURLs lists no URL for a split artifact: none returns the whole file.
+func (s *mirrorSource) ArtifactURLs(Artifact) []string {
+	if s.mirror.Part > 0 {
 		return nil
 	}
-	return []string{loc}
+	return []string{s.mirror.URL}
 }
 
-func (s *repositorySource) Open(ctx context.Context, a Artifact, offset int64) (io.ReadCloser, int64, error) {
-	loc, err := s.location(a)
-	if err != nil {
+func (s *mirrorSource) Open(ctx context.Context, a Artifact, offset int64) (io.ReadCloser, int64, error) {
+	if s.mirror.Part <= 0 {
+		return s.open(ctx, a, 0, offset)
+	}
+	if a.Size < 0 {
+		return nil, 0, fmt.Errorf("%w: split artifact of unknown size", ErrInvalid)
+	}
+	r := &partReader{offset: offset, part: s.mirror.Part, size: a.Size, open: func(i, offset int64) (io.ReadCloser, int64, error) {
+		return s.open(ctx, a, i, offset)
+	}}
+	if err := r.next(); err != nil {
 		return nil, 0, err
 	}
-	a.URL = loc
+	return r, offset, nil
+}
+
+func (s *mirrorSource) open(ctx context.Context, a Artifact, i, offset int64) (io.ReadCloser, int64, error) {
+	a.URL = s.mirror.file(i)
 	return (&HTTPSource{Client: s.client}).Open(ctx, a, offset)
+}
+
+// partReader reads the parts of a split file as one stream. Each part is
+// requested when the one before it ends.
+type partReader struct {
+	open func(i, offset int64) (r io.ReadCloser, start int64, err error)
+	body io.ReadCloser
+	// offset is the position in the whole file, left what is still to come
+	// from body.
+	offset, left, part, size int64
+	closed                   bool
+}
+
+func (r *partReader) next() error {
+	i, at := r.offset/r.part, r.offset%r.part
+	body, start, err := r.open(i, at)
+	if err != nil {
+		return err
+	}
+	// A server without ranges sends the part from its beginning.
+	if _, err = io.CopyN(io.Discard, body, at-start); err != nil {
+		closeQuietly(body)
+		return fmt.Errorf("selfupdate: part %d: %w", i+1, noEOF(err))
+	}
+	r.body, r.left = body, min(r.part, r.size-i*r.part)-at
+	return nil
+}
+
+func (r *partReader) Read(p []byte) (int, error) {
+	if r.closed {
+		return 0, fs.ErrClosed
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if r.left == 0 {
+		if r.offset >= r.size {
+			return 0, io.EOF
+		}
+		closeQuietly(r.body)
+		if err := r.next(); err != nil {
+			r.closed = true
+			return 0, err
+		}
+	}
+	n, err := r.body.Read(p[:min(int64(len(p)), r.left)])
+	r.offset += int64(n)
+	r.left -= int64(n)
+	if err != nil && r.left == 0 {
+		return n, nil // the part is complete
+	}
+	if err != nil {
+		return n, fmt.Errorf("selfupdate: part %d: %w", r.offset/r.part+1, noEOF(err))
+	}
+	return n, nil
+}
+
+func (r *partReader) Close() error {
+	if r.closed {
+		return nil
+	}
+	r.closed = true
+	return r.body.Close()
+}
+
+// noEOF keeps an end inside a part from passing for the end of the file.
+func noEOF(err error) error {
+	if errors.Is(err, io.EOF) {
+		return io.ErrUnexpectedEOF
+	}
+	return err
 }

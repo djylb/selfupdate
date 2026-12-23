@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"slices"
 	"sync"
@@ -29,13 +30,14 @@ type ResolverConfig struct {
 	// State persists the highest serial and recovery across restarts.
 	// Nil remembers serials in memory for this resolver and disables Rotate.
 	State State
-	// Mirror binds artifact mirrors from the winning signed manifest.
-	Mirror    MirrorFunc
-	Clock     timeshim.Clock
-	Product   string
-	Sources   []Source
-	Trust     Trust
-	MinSerial uint64
+	// MirrorClient fetches artifacts from the mirrors a signed manifest
+	// lists. Nil leaves the mirrors out.
+	MirrorClient *http.Client
+	Clock        timeshim.Clock
+	Product      string
+	Sources      []Source
+	Trust        Trust
+	MinSerial    uint64
 	// SourceGrace bounds the wait for other sources after a valid answer.
 	// Zero means two seconds. A negative duration waits for all sources.
 	SourceGrace time.Duration
@@ -413,13 +415,9 @@ func (r *Resolver) resolution(opened *Opened, primary int, rel *Release, a *Arti
 			result.sources = append(result.sources, src)
 		}
 	}
-	if bind := r.config.Mirror; bind != nil && len(opened.KeyIDs) > 0 {
-		for _, source := range opened.Manifest.Sources {
-			if ref, ok := a.Mirror[source.ID]; ok {
-				if mirror := bind(source, ref); mirror != nil {
-					result.sources = append(result.sources, mirror)
-				}
-			}
+	if client := r.config.MirrorClient; client != nil && len(opened.KeyIDs) > 0 {
+		for _, m := range a.Mirrors {
+			result.sources = append(result.sources, m.Source(client))
 		}
 	}
 	for _, src := range result.sources {
@@ -524,6 +522,29 @@ func VerifyPublished(ctx context.Context, m *Manifest, src Source) error {
 			}
 			if err := verifyPublishedArtifact(ctx, src, &a); err != nil {
 				return fmt.Errorf("selfupdate: release %s artifact %s: %w", rel.Version, a.Name, err)
+			}
+		}
+	}
+	return nil
+}
+
+// VerifyMirrors downloads every artifact in m from each of its mirrors and
+// verifies it. A nil client means [http.DefaultClient].
+func VerifyMirrors(ctx context.Context, m *Manifest, client *http.Client) error {
+	if m == nil {
+		return fmt.Errorf("%w: missing manifest", ErrInvalid)
+	}
+	if err := m.validate(); err != nil {
+		return err
+	}
+	for i := range m.Releases {
+		rel := &m.Releases[i]
+		for j := range rel.Artifacts {
+			a := rel.Artifacts[j].clone()
+			for _, mirror := range a.Mirrors {
+				if err := verifyPublishedArtifact(ctx, mirror.Source(client), &a); err != nil {
+					return fmt.Errorf("selfupdate: release %s artifact %s at mirror %s: %w", rel.Version, a.Name, mirror.URL, err)
+				}
 			}
 		}
 	}

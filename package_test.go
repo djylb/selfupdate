@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -16,20 +18,24 @@ func packageManifest() *Manifest {
 	apk := artifactFor("app", "client.apk", FormatRaw, []byte("package"))
 	apk.OS, apk.Arch, apk.Kind = "android", "arm64", KindAPK
 	apk.Attrs = PackageAttrs{ApplicationID: "test.app", VersionCode: 7, CertificateSHA256: zero64, MinSDK: 21, ABI: "arm64-v8a"}
-	apk.Mirror = map[string]MirrorRef{"cache": {Commit: strings.Repeat("a", 40)}}
+	apk.Mirrors = []Mirror{{URL: "https://cdn.invalid/files/client.apk"}}
 	msi := artifactFor("app", "client.msi", FormatRaw, []byte("installer"))
 	msi.OS, msi.Arch, msi.Kind = "windows", "amd64", KindMSI
 	msi.Attrs = PackageAttrs{SignerSubject: "CN=Publisher", CertificateSHA256: zero64}
 	file := artifactFor("app", "plain", FormatRaw, []byte("file"))
 	file.OS, file.Arch = msi.OS, msi.Arch
 	m := manifestOf("app", Release{Version: "2.0.0", MinPeerVersion: "1.5.0", Channels: []string{"stable"}, Rollout: &Rollout{Percent: 50}, Artifacts: []Artifact{apk, msi, file}})
-	m.Sources = []MirrorSource{{ID: "cache", Repository: "owner/files"}}
 	return m
+}
+
+func badMirror(url string, part int64) func(*Manifest) {
+	return func(m *Manifest) { m.Releases[0].Artifacts[0].Mirrors = []Mirror{{URL: url, Part: part}} }
 }
 
 func TestSignedPackages(t *testing.T) {
 	key := newTestKey(t)
 	m := packageManifest()
+	m.Releases[0].Artifacts[0].Mirrors[0].Part = 3
 	data := mustSign(t, m, key)
 	var env envelope
 	must(t, json.Unmarshal(data, &env))
@@ -41,16 +47,16 @@ func TestSignedPackages(t *testing.T) {
 	opened, err := OpenManifest(data, key.trust(), testNow)
 	must(t, err)
 	r := &opened.Manifest.Releases[0]
-	if r.MinPeerVersion != "1.5.0" || r.Rollout.Percent != 50 || r.Channels[0] != "stable" || opened.Manifest.Sources[0] != m.Sources[0] {
+	if r.MinPeerVersion != "1.5.0" || r.Rollout.Percent != 50 || r.Channels[0] != "stable" {
 		t.Fatal("lost release metadata")
 	}
 	for _, a := range m.Releases[0].Artifacts {
 		got, _ := selectArtifact(r, a.Name, Platform{OS: a.OS, Arch: a.Arch, Kind: a.Kind}, toSet(LibraryCapabilities()))
-		if got == nil || got.URL != a.URL || got.Attrs != a.Attrs || got.Mirror["cache"] != a.Mirror["cache"] {
+		if got == nil || got.URL != a.URL || got.Attrs != a.Attrs || !slices.Equal(got.Mirrors, a.Mirrors) {
 			t.Fatalf("selected %+v for %s", got, a.URL)
 		}
 	}
-	for _, field := range []string{"apk", "owner/files", strings.Repeat("a", 40), "test.app", "1.5.0", "stable", "50", "CN=Publisher"} {
+	for _, field := range []string{"apk", "cdn.invalid", "test.app", "1.5.0", "stable", "50", "CN=Publisher"} {
 		changed := env
 		changed.Payload = bytes.Replace(env.Payload, []byte(field), []byte("changed"), 1)
 		altered, marshalErr := json.Marshal(changed)
@@ -59,7 +65,7 @@ func TestSignedPackages(t *testing.T) {
 			t.Errorf("tampered %s: %v", field, openErr)
 		}
 	}
-	for _, field := range []string{"repository", "commit", "version_code", "min_peer_version", "package"} {
+	for _, field := range []string{"mirrors", "part", "version_code", "min_peer_version", "package"} {
 		payload := strings.Replace(string(env.Payload), `"`+field+`":`, `"future":true,"`+field+`":`, 1)
 		if _, decodeErr := DecodeManifest([]byte(payload)); !errors.Is(decodeErr, ErrMalformedManifest) {
 			t.Errorf("publisher accepted unknown field near %s", field)
@@ -79,8 +85,14 @@ func TestPackageMatrix(t *testing.T) {
 		"no signer":      func(m *Manifest) { m.Releases[0].Artifacts[1].Attrs.SignerSubject = "" },
 		"no team":        func(m *Manifest) { m.Releases[0].Artifacts[1].Kind = KindPKG },
 		"no sha256":      func(m *Manifest) { m.Releases[0].Artifacts[0].SHA256 = "" },
-		"no mirror":      func(m *Manifest) { m.Sources = nil },
-		"short commit":   func(m *Manifest) { m.Releases[0].Artifacts[0].Mirror["cache"] = MirrorRef{Commit: "abc"} },
+		"negative part":  badMirror("https://cdn.invalid/a", -1),
+		"part too large": badMirror("https://cdn.invalid/a", 7),
+		"split host":     badMirror("https://cdn.invalid", 3),
+		"split folder":   badMirror("https://cdn.invalid/a/", 3),
+		"split query":    badMirror("https://cdn.invalid/a?b=1", 3),
+		"relative":       badMirror("files/a", 0),
+		"other scheme":   badMirror("ftp://cdn.invalid/a", 0),
+		"credentials":    badMirror("https://user@cdn.invalid/a", 0),
 		"invalid peer":   func(m *Manifest) { m.Releases[0].MinPeerVersion = "latest" },
 	} {
 		m := packageManifest()
@@ -103,31 +115,143 @@ type mirrorTransport func(*http.Request) (*http.Response, error)
 
 func (f mirrorTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
-func TestRepositoryMirror(t *testing.T) {
+func TestSplitMirror(t *testing.T) {
+	const (
+		whole = "package"
+		part  = 3 // pac, kag, e
+	)
+	for name, tc := range map[string]struct {
+		have    string // resumed prefix
+		want    string // requests, as part name and range
+		ranges  bool
+		broken  string // part that ends early
+		missing string
+		err     error
+	}{
+		"whole":         {want: "client.apk.001 client.apk.002 client.apk.003", ranges: true},
+		"inside":        {have: "pack", want: "client.apk.002bytes=1- client.apk.003", ranges: true},
+		"boundary":      {have: "pac", want: "client.apk.002 client.apk.003", ranges: true},
+		"last":          {have: "packag", want: "client.apk.003", ranges: true},
+		"no ranges":     {have: "packa", want: "client.apk.002bytes=2- client.apk.003"},
+		"short part":    {want: "client.apk.001 client.apk.002", ranges: true, broken: "client.apk.002", err: io.ErrUnexpectedEOF},
+		"bad prefix":    {have: "xxxx", want: "client.apk.002bytes=1- client.apk.003 client.apk.001 client.apk.002 client.apk.003", ranges: true},
+		"missing first": {want: "client.apk.001", missing: "client.apk.001", err: ErrHTTPStatus},
+		"missing last":  {want: "client.apk.001 client.apk.002 client.apk.003", missing: "client.apk.003", err: ErrHTTPStatus},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := packageManifest()
+			a := m.Releases[0].Artifacts[0]
+			mirror := Mirror{URL: a.Mirrors[0].URL, Part: part}
+			files := mirror.Files(a.Size)
+			var got []string
+			client := &http.Client{Transport: mirrorTransport(func(req *http.Request) (*http.Response, error) {
+				file := req.URL.Path[strings.LastIndexByte(req.URL.Path, '/')+1:]
+				rng := req.Header.Get("Range")
+				got = append(got, file+rng)
+				i := slices.Index(files, req.URL.String())
+				if i < 0 || file == tc.missing {
+					return &http.Response{Request: req, StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
+				}
+				body := whole[i*part : min((i+1)*part, len(whole))]
+				if file == tc.broken {
+					body = body[:1]
+				}
+				resp := &http.Response{Request: req, StatusCode: http.StatusOK, Header: http.Header{}}
+				if rng != "" && tc.ranges {
+					from := int(rng[len("bytes=")] - '0')
+					resp.StatusCode = http.StatusPartialContent
+					resp.Header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", from, len(body)-1, len(body)))
+					body = body[from:]
+				}
+				resp.Body = io.NopCloser(strings.NewReader(body))
+				return resp, nil
+			})}
+			dst := filepath.Join(t.TempDir(), "file")
+			must(t, os.WriteFile(dst, []byte(tc.have), 0o600))
+			f, err := Download(t.Context(), mirror.Source(client), a, dst, DownloadOptions{})
+			if !errors.Is(err, tc.err) {
+				t.Fatalf("download: %v, want %v", err, tc.err)
+			}
+			if requests := strings.Join(got, " "); requests != tc.want {
+				t.Errorf("requests %q, want %q", requests, tc.want)
+			}
+			if err != nil {
+				if kept := readFile(t, dst); !strings.HasPrefix(whole, kept) {
+					t.Errorf("kept %q", kept)
+				}
+				return
+			}
+			must(t, f.Close())
+			if got := readFile(t, dst); got != whole {
+				t.Errorf("downloaded %q", got)
+			}
+		})
+	}
+}
+
+func TestSplitMirrorFiles(t *testing.T) {
+	for size, want := range map[int64]string{4: "a.001 a.002", 6: "a.001 a.002", 7: "a.001 a.002 a.003"} {
+		if got := strings.Join(Mirror{URL: "a", Part: 3}.Files(size), " "); got != want {
+			t.Errorf("%d bytes: %s, want %s", size, got, want)
+		}
+	}
+	if got := (Mirror{URL: "a"}).Files(7); !slices.Equal(got, []string{"a"}) {
+		t.Errorf("whole file: %v", got)
+	}
+	src := Mirror{URL: "https://cdn.invalid/a", Part: 3}.Source(nil)
+	if _, _, err := src.Open(t.Context(), Artifact{Size: UnknownSize}, 0); !errors.Is(err, ErrInvalid) {
+		t.Errorf("unknown size: %v", err)
+	}
+}
+
+type countedBody struct {
+	io.Reader
+	open *int
+}
+
+func (b countedBody) Close() error { *b.open--; return nil }
+
+// TestSplitMirrorSigned follows a split file, an exact multiple of its
+// parts, from the signed manifest to the download.
+func TestSplitMirrorSigned(t *testing.T) {
 	key := newTestKey(t)
 	m := packageManifest()
+	pinned := artifactFor("app", "client.apk", FormatRaw, []byte("abcdef"))
 	a := &m.Releases[0].Artifacts[0]
-	a.URL = "https://origin.invalid/releases/client%20file.apk?ignored=1#fragment"
-	want := "https://cache.invalid/files/owner/files@" + a.Mirror["cache"].Commit + "/client%20file.apk"
+	a.Size, a.SHA256, a.SHA512 = pinned.Size, pinned.SHA256, pinned.SHA512
+	a.Mirrors[0].Part = 3
+	open := 0
+	content := map[string]string{"client.apk.001": "abc", "client.apk.002": "def"}
 	client := &http.Client{Transport: mirrorTransport(func(req *http.Request) (*http.Response, error) {
-		if req.URL.String() != want || req.Header.Get("Range") != "bytes=3-" {
-			t.Fatalf("mirror request %s, headers %v", req.URL, req.Header)
+		part, ok := content[req.URL.Path[strings.LastIndexByte(req.URL.Path, '/')+1:]]
+		if !ok {
+			t.Errorf("unexpected request %s", req.URL)
 		}
-		return &http.Response{Request: req, StatusCode: http.StatusPartialContent, Header: http.Header{"Content-Range": {"bytes 3-6/7"}}, Body: io.NopCloser(strings.NewReader("kage"))}, nil
+		open++
+		return &http.Response{Request: req, StatusCode: http.StatusOK, Body: countedBody{strings.NewReader(part), &open}}, nil
 	})}
-	bind := RepositoryMirror("cache", "https://cache.invalid/files/", client)
-	src := memSource{doc: mustSign(t, m, key), data: map[string][]byte{a.URL: []byte("pac")}}
-	r, err := NewResolver(ResolverConfig{Product: m.Product, Trust: key.trust(), Sources: []Source{src}, Mirror: bind, Clock: testClock()})
+	r, err := NewResolver(ResolverConfig{Product: m.Product, Trust: key.trust(), Sources: []Source{memSource{doc: mustSign(t, m, key)}},
+		MirrorClient: client, Clock: testClock()})
 	must(t, err)
-	ctx := t.Context()
-	result, err := r.Exact(ctx, "2.0.0", Platform{OS: a.OS, Arch: a.Arch, Kind: a.Kind}, "")
+	res, err := r.Exact(t.Context(), "2.0.0", Platform{OS: a.OS, Arch: a.Arch, Kind: a.Kind}, "")
 	must(t, err)
-	if len(result.URLs) != 1 || result.URLs[0] != want {
-		t.Fatalf("mirror URLs %v", result.URLs)
+	if !slices.Equal(res.URLs, []string{a.URL}) {
+		t.Errorf("URLs %v name a split mirror", res.URLs)
 	}
-	f, err := result.Download(ctx, filepath.Join(t.TempDir(), "file"), DownloadOptions{})
+	dst := filepath.Join(t.TempDir(), "file")
+	f, err := res.Download(t.Context(), dst, DownloadOptions{})
 	must(t, err)
 	must(t, f.Close())
+	if got := readFile(t, dst); got != "abcdef" || open != 0 {
+		t.Errorf("downloaded %q, %d bodies left open", got, open)
+	}
+	one := *m
+	one.Releases = []Release{{Version: "2.0.0", Artifacts: []Artifact{*a}}}
+	must(t, VerifyMirrors(t.Context(), &one, client))
+	content["client.apk.002"] = "dex"
+	if err = VerifyMirrors(t.Context(), &one, client); !errors.Is(err, ErrDigestMismatch) || open != 0 {
+		t.Errorf("wrong part: %v, %d bodies left open", err, open)
+	}
 }
 
 func TestDownloadUnpacked(t *testing.T) {

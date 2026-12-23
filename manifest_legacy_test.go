@@ -78,7 +78,6 @@ func TestLegacyManifestInterop(t *testing.T) {
 	image := file
 	image.Kind, image.Image, image.URL, image.Format, image.SHA512 = KindImage, "images/app", "", FormatUnknown, ""
 	packages := packageManifest()
-	m.Sources = packages.Sources
 	extra := packages.Releases[0].Artifacts[:2:2]
 	extra[0].OS, extra[0].Arch = "linux", "arm" // same platform as file: legacy readers must pass it over
 	m.Releases = append(m.Releases, Release{Version: "0.35.7", MinPeerVersion: "0.35.0", Artifacts: append(extra, image, variant, file)})

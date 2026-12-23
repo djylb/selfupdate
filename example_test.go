@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/djylb/selfupdate"
@@ -93,17 +92,16 @@ func ExampleSignManifest() {
 		Product:   "app",
 		Published: time.Unix(1, 0).UTC(),
 		Expires:   time.Unix(1, 0).UTC().Add(30 * 24 * time.Hour),
-		Sources:   []selfupdate.MirrorSource{{ID: "cache", Repository: "owner/files"}},
 		Releases: []selfupdate.Release{{
 			Version: "1.5.0", MinPeerVersion: "1.0.0",
 			Channels: []string{"stable"}, Rollout: &selfupdate.Rollout{Percent: 25},
 			Artifacts: []selfupdate.Artifact{{
 				Name: "app", OS: "linux", Arch: "amd64", Kind: selfupdate.KindDEB,
-				Mirror: map[string]selfupdate.MirrorRef{"cache": {Commit: strings.Repeat("a", 40)}},
-				URL:    "app-1.5.0-linux-amd64.deb",
-				Size:   int64(len(binary)),
-				SHA256: fmt.Sprintf("%x", d.SHA256),
-				Format: selfupdate.FormatRaw,
+				Mirrors: []selfupdate.Mirror{{URL: "https://cdn.example.com/files/app-1.5.0-linux-amd64.deb"}},
+				URL:     "app-1.5.0-linux-amd64.deb",
+				Size:    int64(len(binary)),
+				SHA256:  fmt.Sprintf("%x", d.SHA256),
+				Format:  selfupdate.FormatRaw,
 			}},
 		}},
 	}

@@ -105,8 +105,8 @@ The format follows from the file name (`-format raw` is needed for plain
 files), `-member` checks that the archive holds the program, and the URL
 defaults to the file name, relative to the manifest. `verify -dist dir`
 checks the size and digests of every artifact with a relative URL against
-its file below `dir`; artifacts with absolute `http`/`https` URLs are
-downloaded and checked the same way with `-fetch`. An artifact the given
+its file below `dir`; artifacts with absolute `http`/`https` URLs and all
+mirrors are downloaded and checked the same way with `-fetch`. An artifact the given
 flags do not cover makes `verify` fail and lists it, so a pass means every
 artifact was checked. `manifest.json` is the
 JSON form of `Manifest`, and `sign` refuses unknown fields and lint errors:
@@ -218,7 +218,7 @@ returned file open through the platform checks.
 r, err := selfupdate.NewResolver(selfupdate.ResolverConfig{
     Product: "app", Sources: sources, Trust: trust,
     State: selfupdate.FileState(statePath),
-    Mirror: selfupdate.RepositoryMirror("cache", baseURL, client),
+    MirrorClient: client,
 })
 if err != nil { return err }
 res, err := r.Upgrade(ctx, selfupdate.Query{
@@ -236,14 +236,22 @@ defer pkg.File.Close()
 return checkPlatformIdentity(pkg.File, pkg.Attrs)
 ```
 
-`RepositoryMirror` uses the caller-approved HTTP base and requests
-`base/repository@commit/filename`. It uses the final path component even
-when the signed artifact URL is absolute. The original host, directory,
-query and fragment are discarded on the mirror attempt. The original URL
-remains available to the ordinary sources. The signed `mirror` map must
-reference the configured ID. For another layout, supply your own `MirrorFunc`.
-Omit it to use configured sources alone. A later signed manifest can change
-the repository and commit.
+An artifact can list `mirrors`, further absolute URLs of the same file in
+order of preference. They are part of the signed manifest, so clients build
+no addresses themselves and a new manifest changes them for everyone. The
+manifest may come from any source. The configured sources open the
+artifact's own `url` first, then `MirrorClient` fetches the mirrors. Leave
+it nil to use the configured sources alone.
+
+Some hosts limit the size of one file. Cut a larger file into consecutive
+pieces of equal length, publish them at the mirror's URL followed by `.001`,
+`.002` and so on (`Mirror.Files` lists the URLs), and add the length as
+`part`: `{"url": "https://cdn.example.com/files/app.apk", "part": 16000000}`.
+Without `part` the URL is the whole file. `size` and the digests are always
+those of the whole file, which is what the client checks and stores. A
+transfer that breaks off resumes inside the piece it had reached, on the
+mirror or on another source. `Resolution.URLs` leaves a split mirror out,
+since no single URL returns the file.
 
 Format 1 accepts these additional fields. This excerpt shows the
 publisher input for a package. Supply the actual file size and both
@@ -251,7 +259,6 @@ SHA-256 values before signing.
 
 ```jsonc
 {
-  "sources": [{"id": "cache", "repository": "owner/files"}],
   "releases": [{
     "version": "2.0.0", "min_peer_version": "1.5.0",
     "channels": ["stable"], "rollout": {"percent": 25, "paused": false},
@@ -262,7 +269,7 @@ SHA-256 values before signing.
       "attrs": {"application_id": "test.app", "version_code": 7,
                 "certificate_sha256": "<certificate digest>",
                 "min_sdk": 21, "abi": "arm64-v8a"},
-      "mirror": {"cache": {"commit": "<full commit ID>"}}
+      "mirrors": [{"url": "https://cdn.example.com/files/app.apk"}]
     }]
   }]
 }
@@ -292,8 +299,8 @@ SHA-256 values before signing.
 - `min_peer_version` is a semantic version for caller policy. Channels
   and rollout apply to `Upgrade`. `Exact` is a direct lookup. Use `requires`
   for capabilities a client must understand.
-- `sources` is ordered by preference. A `mirror` entry refers to its ID
-  and pins a full 40- or 64-digit lowercase hexadecimal commit ID.
+- `mirrors` holds absolute http or https URLs without credentials or
+  fragment. `part` is optional, positive and below `size`.
 - Publication with `DecodeManifest` and the signing command rejects unknown
   fields, including nested attributes. `OpenManifest` verifies the exact
   payload bytes before ignoring unknown fields. Duplicate keys are errors.

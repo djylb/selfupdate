@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -42,8 +41,6 @@ type Manifest struct {
 	// it limits how long an attacker can replay an old signed manifest to
 	// hold clients back on a vulnerable version.
 	Expires time.Time `json:"expires"`
-	// Sources describes artifact mirrors in preference order.
-	Sources []MirrorSource `json:"sources,omitempty"`
 	// Generation identifies the release key generation after recovery.
 	Generation uint64 `json:"generation,omitempty"`
 	// Facts declares the facts rules may ask about.
@@ -122,7 +119,7 @@ type Action struct {
 //goland:noinspection GoMixedReceiverTypes
 func (a Artifact) clone() Artifact {
 	c := a
-	c.Mirror = maps.Clone(a.Mirror)
+	c.Mirrors = slices.Clone(a.Mirrors)
 	if a.Unpacked != nil {
 		p := *a.Unpacked
 		c.Unpacked = &p
@@ -168,8 +165,9 @@ type Artifact struct {
 	Attrs PackageAttrs `json:"attrs,omitzero"`
 	// Unpacked pins the bytes DownloadPackage returns after gzip decoding.
 	Unpacked *FilePin `json:"unpacked,omitempty"`
-	// Mirror maps source IDs to immutable locations for this file.
-	Mirror map[string]MirrorRef `json:"mirror,omitempty"`
+	// Mirrors lists further locations of this file in preference order,
+	// tried after the sources; see [ResolverConfig.MirrorClient].
+	Mirrors []Mirror `json:"mirrors,omitempty"`
 	// Size is the exact size of the file in bytes.
 	Size int64 `json:"size"`
 	// Format is how the file is packed.
@@ -386,10 +384,15 @@ func (a Artifact) validatePins() error {
 	if err := a.Attrs.validate(kind); err != nil {
 		return err
 	}
+	for _, m := range a.Mirrors {
+		if err := m.validate(a.Size); err != nil {
+			return err
+		}
+	}
 	switch {
 	case kind == KindImage:
 		if a.Name == "" || a.Image == "" || strings.ContainsAny(a.Image, "@ \t\r\n?#") || strings.Contains(a.Image, "//") ||
-			a.URL != "" || len(a.Mirror) > 0 ||
+			a.URL != "" || len(a.Mirrors) > 0 ||
 			strings.Contains(a.Image[strings.LastIndex(a.Image, "/")+1:], ":") ||
 			!isHex(a.SHA256, sha256.Size) || a.SHA512 != "" || a.Action != nil {
 			return fmt.Errorf("%w: invalid image artifact %s", ErrMalformedManifest, a.Name)
@@ -516,7 +519,6 @@ func decodeLenient(payload []byte) (*Manifest, error) {
 	var w struct {
 		Published  time.Time                  `json:"published"`
 		Expires    time.Time                  `json:"expires"`
-		Sources    []MirrorSource             `json:"sources"`
 		Generation uint64                     `json:"generation"`
 		Facts      map[string]json.RawMessage `json:"facts"`
 		Baseline   *[]json.RawMessage         `json:"baseline"`
@@ -532,7 +534,7 @@ func decodeLenient(payload []byte) (*Manifest, error) {
 	}
 	m := &Manifest{
 		Published: w.Published, Expires: w.Expires, Product: w.Product,
-		Sources: w.Sources, Generation: w.Generation, Requires: w.Requires, Format: w.Format, Serial: w.Serial,
+		Generation: w.Generation, Requires: w.Requires, Format: w.Format, Serial: w.Serial,
 	}
 	for name, raw := range w.Facts {
 		var f Fact
@@ -702,9 +704,6 @@ func (m *Manifest) validateCore() error {
 		return fmt.Errorf("%w: published after it expires", ErrMalformedManifest)
 	case m.Baseline == nil:
 		return fmt.Errorf("%w: no baseline", ErrMalformedManifest)
-	}
-	if err := m.checkSources(); err != nil {
-		return err
 	}
 	versions := make([]Version, 0, len(m.Releases))
 	for i := range m.Releases {

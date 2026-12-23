@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -229,29 +230,20 @@ func TestHighestVerifiedManifest(t *testing.T) {
 	}
 }
 
-type resumeMirror struct {
-	memSource
-	offset int64
-}
-
-func (s *resumeMirror) Open(ctx context.Context, a Artifact, offset int64) (io.ReadCloser, int64, error) {
-	s.offset = offset
-	return s.memSource.Open(ctx, a, offset)
-}
-
 func TestPackageMirrorResume(t *testing.T) {
 	key := newTestKey(t)
 	m := packageManifest()
 	a := m.Releases[0].Artifacts[0]
 	src := memSource{doc: mustSign(t, m, key), data: map[string][]byte{a.URL: []byte("pac")}}
-	mirror := &resumeMirror{memSource: memSource{data: map[string][]byte{a.URL: []byte("package")}}}
-	r, err := NewResolver(ResolverConfig{Product: "app", Clock: timeshim.NewFake(testNow), Trust: key.trust(), Sources: []Source{src},
-		Mirror: func(source MirrorSource, ref MirrorRef) Source {
-			if source != m.Sources[0] || ref != a.Mirror["cache"] {
-				t.Fatal("wrong mirror")
-			}
-			return mirror
-		}})
+	content, ranges := "package", []string(nil)
+	client := &http.Client{Transport: mirrorTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() != a.Mirrors[0].URL {
+			t.Errorf("mirror request %s", req.URL)
+		}
+		ranges = append(ranges, req.Header.Get("Range"))
+		return &http.Response{Request: req, StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(content))}, nil
+	})}
+	r, err := NewResolver(ResolverConfig{Product: "app", Clock: timeshim.NewFake(testNow), Trust: key.trust(), Sources: []Source{src}, MirrorClient: client})
 	must(t, err)
 	ctx := t.Context()
 	p := Platform{OS: a.OS, Arch: a.Arch, Kind: KindAPK}
@@ -259,18 +251,18 @@ func TestPackageMirrorResume(t *testing.T) {
 	must(t, err)
 	res.Artifact.Attrs.VersionCode = 1
 	res.Artifact.SHA256 = zero64
-	res.Artifact.Mirror["cache"] = MirrorRef{}
+	res.Artifact.Mirrors[0] = Mirror{}
 	dst := filepath.Join(t.TempDir(), "output")
 	pkg, err := res.DownloadPackage(ctx, dst, DownloadOptions{})
 	must(t, err)
 	body, err := io.ReadAll(pkg.File)
 	must(t, err)
 	must(t, pkg.File.Close())
-	if mirror.offset != 3 || string(body) != "package" || pkg.Kind != KindAPK || pkg.Attrs != a.Attrs {
-		t.Fatalf("download %+v at %d: %q", pkg, mirror.offset, body)
+	if !slices.Equal(ranges, []string{"bytes=3-"}) || string(body) != "package" || pkg.Kind != KindAPK || pkg.Attrs != a.Attrs {
+		t.Fatalf("download %+v with %q: %q", pkg, ranges, body)
 	}
 	src.data[a.URL] = []byte("corrupt")
-	mirror.data[a.URL] = []byte("another")
+	content = "another"
 	if _, err = res.DownloadPackage(ctx, dst+"2", DownloadOptions{}); !errors.Is(err, ErrDigestMismatch) {
 		t.Fatalf("corrupt: %v", err)
 	}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -126,8 +127,9 @@ type ActionFunc func(ctx context.Context, a ActionContext) (ActionResult, error)
 // [Updater.RecordOutcome], commits after a health check when the status is
 // pending, and from time to time calls [Updater.Update] and restarts.
 type Updater struct {
-	// Mirror binds artifact mirrors from the winning signed manifest.
-	Mirror MirrorFunc
+	// MirrorClient fetches artifacts from the mirrors a signed manifest
+	// lists. Nil leaves the mirrors out.
+	MirrorClient *http.Client
 	// SourceGrace bounds the wait after the first verified manifest.
 	// Zero means two seconds. Negative waits for all sources.
 	SourceGrace time.Duration
@@ -430,7 +432,7 @@ func (u *Updater) Check(ctx context.Context) (*Plan, error) {
 		return nil, err
 	}
 	resolver, err := NewResolver(ResolverConfig{
-		State: st, Mirror: u.Mirror, Sources: u.Sources, Trust: u.Trust, Product: u.Product, Clock: u.Clock, MinSerial: minSerial,
+		State: st, MirrorClient: u.MirrorClient, Sources: u.Sources, Trust: u.Trust, Product: u.Product, Clock: u.Clock, MinSerial: minSerial,
 		SourceGrace: u.SourceGrace, SequentialSources: u.SequentialSources,
 	})
 	if err != nil {

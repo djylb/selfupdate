@@ -8,7 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -88,37 +88,48 @@ func (p PackageAttrs) validate(k ArtifactKind) error {
 	return nil
 }
 
-// MirrorSource names an artifact repository understood by the caller.
-type MirrorSource struct {
-	ID         string `json:"id"`
-	Repository string `json:"repository"`
+// Mirror is a further location of an artifact, given in full by the signed
+// manifest, so that clients need no rule to build it and publishers can add
+// and change locations without updating clients.
+type Mirror struct {
+	// URL is the absolute http or https URL of the file.
+	URL string `json:"url"`
+	// Part splits the file for a host that limits the size of one file: the
+	// mirror holds consecutive pieces of Part bytes, the last one possibly
+	// shorter, at the URLs from [Mirror.Files]. The size and digests of the
+	// artifact stay those of the whole file. Zero means one file; otherwise
+	// Part must be below the artifact size.
+	Part int64 `json:"part,omitempty"`
 }
 
-// MirrorRef pins a file to a full hexadecimal repository commit ID.
-type MirrorRef struct {
-	Commit string `json:"commit"`
-}
-
-// MirrorFunc binds a signed repository and revision to a transport. Return
-// nil to decline a mirror. Only Open and optional URL discovery are used.
-type MirrorFunc func(MirrorSource, MirrorRef) Source
-
-func (m *Manifest) checkSources() error {
-	ids := map[string]bool{}
-	for _, s := range m.Sources {
-		if strings.TrimSpace(s.ID) == "" || ids[s.ID] || !fs.ValidPath(s.Repository) || s.Repository == "." || strings.ContainsAny(s.Repository, "\\@?#:% ") {
-			return fmt.Errorf("%w: invalid or duplicate mirror %q", ErrMalformedManifest, s.ID)
-		}
-		ids[s.ID] = true
+// Files returns the URLs of a file of the given size in order: URL itself,
+// or URL.001, URL.002 and so on if the file is split.
+func (m Mirror) Files(size int64) []string {
+	if m.Part <= 0 {
+		return []string{m.URL}
 	}
-	for i := range m.Releases {
-		for j := range m.Releases[i].Artifacts {
-			for id, ref := range m.Releases[i].Artifacts[j].Mirror {
-				if !ids[id] || (!isHex(ref.Commit, 20) && !isHex(ref.Commit, sha256.Size)) {
-					return fmt.Errorf("%w: unknown mirror or invalid commit for %q", ErrMalformedManifest, id)
-				}
-			}
-		}
+	var files []string
+	for i, left := int64(0), size; left > 0; i, left = i+1, left-m.Part {
+		files = append(files, m.file(i))
+	}
+	return files
+}
+
+// file returns the URL of piece i, or of the file if it is not split.
+func (m Mirror) file(i int64) string {
+	if m.Part <= 0 {
+		return m.URL
+	}
+	return fmt.Sprintf("%s.%03d", m.URL, i+1)
+}
+
+func (m Mirror) validate(size int64) error {
+	u, err := url.Parse(m.URL)
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || strings.Contains(m.URL, "#") {
+		return fmt.Errorf("%w: invalid mirror URL", ErrMalformedManifest)
+	}
+	if m.Part < 0 || (m.Part > 0 && (m.Part >= size || strings.Contains(m.URL, "?") || u.Path == "" || strings.HasSuffix(u.Path, "/"))) {
+		return fmt.Errorf("%w: cannot split into parts of %d bytes: %d bytes at %s", ErrMalformedManifest, m.Part, size, u.Redacted())
 	}
 	return nil
 }
