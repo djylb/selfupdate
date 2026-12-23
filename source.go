@@ -251,20 +251,20 @@ func (*mirrorSource) Fetch(context.Context) ([]byte, error) { return nil, errors
 
 // ArtifactURLs lists no URL for a split artifact: none returns the whole file.
 func (s *mirrorSource) ArtifactURLs(Artifact) []string {
-	if s.mirror.Part > 0 {
+	if s.mirror.PartSize > 0 {
 		return nil
 	}
 	return []string{s.mirror.URL}
 }
 
 func (s *mirrorSource) Open(ctx context.Context, a Artifact, offset int64) (io.ReadCloser, int64, error) {
-	if s.mirror.Part <= 0 {
+	if s.mirror.PartSize <= 0 {
 		return s.open(ctx, a, 0, offset)
 	}
 	if a.Size < 0 {
 		return nil, 0, fmt.Errorf("%w: split artifact of unknown size", ErrInvalid)
 	}
-	r := &partReader{offset: offset, part: s.mirror.Part, size: a.Size, open: func(i, offset int64) (io.ReadCloser, int64, error) {
+	r := &partReader{offset: offset, part: s.mirror.PartSize, size: a.Size, open: func(i, offset int64) (io.ReadCloser, int64, error) {
 		return s.open(ctx, a, i, offset)
 	}}
 	if err := r.next(); err != nil {

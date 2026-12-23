@@ -246,8 +246,8 @@ it nil to use the configured sources alone.
 Some hosts limit the size of one file. Cut a larger file into consecutive
 pieces of equal length, publish them at the mirror's URL followed by `.001`,
 `.002` and so on (`Mirror.Files` lists the URLs), and add the length as
-`part`: `{"url": "https://cdn.example.com/files/app.apk", "part": 16000000}`.
-Without `part` the URL is the whole file. `size` and the digests are always
+`part_size`: `{"url": "https://cdn.example.com/files/app.apk", "part_size": 16000000}`.
+Without `part_size` the URL is the whole file. `size` and the digests are always
 those of the whole file, which is what the client checks and stores. A
 transfer that breaks off resumes inside the piece it had reached, on the
 mirror or on another source. `Resolution.URLs` leaves a split mirror out,
@@ -300,7 +300,7 @@ SHA-256 values before signing.
   and rollout apply to `Upgrade`. `Exact` is a direct lookup. Use `requires`
   for capabilities a client must understand.
 - `mirrors` holds absolute http or https URLs without credentials or
-  fragment. `part` is optional, positive and below `size`.
+  fragment. `part_size` is optional, positive and below `size`.
 - Publication with `DecodeManifest` and the signing command rejects unknown
   fields, including nested attributes. `OpenManifest` verifies the exact
   payload bytes before ignoring unknown fields. Duplicate keys are errors.

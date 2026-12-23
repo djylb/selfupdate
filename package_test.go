@@ -29,13 +29,13 @@ func packageManifest() *Manifest {
 }
 
 func badMirror(url string, part int64) func(*Manifest) {
-	return func(m *Manifest) { m.Releases[0].Artifacts[0].Mirrors = []Mirror{{URL: url, Part: part}} }
+	return func(m *Manifest) { m.Releases[0].Artifacts[0].Mirrors = []Mirror{{URL: url, PartSize: part}} }
 }
 
 func TestSignedPackages(t *testing.T) {
 	key := newTestKey(t)
 	m := packageManifest()
-	m.Releases[0].Artifacts[0].Mirrors[0].Part = 3
+	m.Releases[0].Artifacts[0].Mirrors[0].PartSize = 3
 	data := mustSign(t, m, key)
 	var env envelope
 	must(t, json.Unmarshal(data, &env))
@@ -65,7 +65,7 @@ func TestSignedPackages(t *testing.T) {
 			t.Errorf("tampered %s: %v", field, openErr)
 		}
 	}
-	for _, field := range []string{"mirrors", "part", "version_code", "min_peer_version", "package"} {
+	for _, field := range []string{"mirrors", "part_size", "version_code", "min_peer_version", "package"} {
 		payload := strings.Replace(string(env.Payload), `"`+field+`":`, `"future":true,"`+field+`":`, 1)
 		if _, decodeErr := DecodeManifest([]byte(payload)); !errors.Is(decodeErr, ErrMalformedManifest) {
 			t.Errorf("publisher accepted unknown field near %s", field)
@@ -141,7 +141,7 @@ func TestSplitMirror(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			m := packageManifest()
 			a := m.Releases[0].Artifacts[0]
-			mirror := Mirror{URL: a.Mirrors[0].URL, Part: part}
+			mirror := Mirror{URL: a.Mirrors[0].URL, PartSize: part}
 			files := mirror.Files(a.Size)
 			var got []string
 			client := &http.Client{Transport: mirrorTransport(func(req *http.Request) (*http.Response, error) {
@@ -191,14 +191,14 @@ func TestSplitMirror(t *testing.T) {
 
 func TestSplitMirrorFiles(t *testing.T) {
 	for size, want := range map[int64]string{4: "a.001 a.002", 6: "a.001 a.002", 7: "a.001 a.002 a.003"} {
-		if got := strings.Join(Mirror{URL: "a", Part: 3}.Files(size), " "); got != want {
+		if got := strings.Join(Mirror{URL: "a", PartSize: 3}.Files(size), " "); got != want {
 			t.Errorf("%d bytes: %s, want %s", size, got, want)
 		}
 	}
 	if got := (Mirror{URL: "a"}).Files(7); !slices.Equal(got, []string{"a"}) {
 		t.Errorf("whole file: %v", got)
 	}
-	src := Mirror{URL: "https://cdn.invalid/a", Part: 3}.Source(nil)
+	src := Mirror{URL: "https://cdn.invalid/a", PartSize: 3}.Source(nil)
 	if _, _, err := src.Open(t.Context(), Artifact{Size: UnknownSize}, 0); !errors.Is(err, ErrInvalid) {
 		t.Errorf("unknown size: %v", err)
 	}
@@ -219,7 +219,7 @@ func TestSplitMirrorSigned(t *testing.T) {
 	pinned := artifactFor("app", "client.apk", FormatRaw, []byte("abcdef"))
 	a := &m.Releases[0].Artifacts[0]
 	a.Size, a.SHA256, a.SHA512 = pinned.Size, pinned.SHA256, pinned.SHA512
-	a.Mirrors[0].Part = 3
+	a.Mirrors[0].PartSize = 3
 	open := 0
 	content := map[string]string{"client.apk.001": "abc", "client.apk.002": "def"}
 	client := &http.Client{Transport: mirrorTransport(func(req *http.Request) (*http.Response, error) {

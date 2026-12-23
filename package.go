@@ -94,22 +94,22 @@ func (p PackageAttrs) validate(k ArtifactKind) error {
 type Mirror struct {
 	// URL is the absolute http or https URL of the file.
 	URL string `json:"url"`
-	// Part splits the file for a host that limits the size of one file: the
-	// mirror holds consecutive pieces of Part bytes, the last one possibly
+	// PartSize splits the file for a host that limits the size of one file: the
+	// mirror holds consecutive pieces of PartSize bytes, the last one possibly
 	// shorter, at the URLs from [Mirror.Files]. The size and digests of the
 	// artifact stay those of the whole file. Zero means one file; otherwise
-	// Part must be below the artifact size.
-	Part int64 `json:"part,omitempty"`
+	// PartSize must be below the artifact size.
+	PartSize int64 `json:"part_size,omitempty"`
 }
 
 // Files returns the URLs of a file of the given size in order: URL itself,
 // or URL.001, URL.002 and so on if the file is split.
 func (m Mirror) Files(size int64) []string {
-	if m.Part <= 0 {
+	if m.PartSize <= 0 {
 		return []string{m.URL}
 	}
 	var files []string
-	for i, left := int64(0), size; left > 0; i, left = i+1, left-m.Part {
+	for i, left := int64(0), size; left > 0; i, left = i+1, left-m.PartSize {
 		files = append(files, m.file(i))
 	}
 	return files
@@ -117,7 +117,7 @@ func (m Mirror) Files(size int64) []string {
 
 // file returns the URL of piece i, or of the file if it is not split.
 func (m Mirror) file(i int64) string {
-	if m.Part <= 0 {
+	if m.PartSize <= 0 {
 		return m.URL
 	}
 	return fmt.Sprintf("%s.%03d", m.URL, i+1)
@@ -128,8 +128,8 @@ func (m Mirror) validate(size int64) error {
 	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || strings.Contains(m.URL, "#") {
 		return fmt.Errorf("%w: invalid mirror URL", ErrMalformedManifest)
 	}
-	if m.Part < 0 || (m.Part > 0 && (m.Part >= size || strings.Contains(m.URL, "?") || u.Path == "" || strings.HasSuffix(u.Path, "/"))) {
-		return fmt.Errorf("%w: cannot split into parts of %d bytes: %d bytes at %s", ErrMalformedManifest, m.Part, size, u.Redacted())
+	if m.PartSize < 0 || (m.PartSize > 0 && (m.PartSize >= size || strings.Contains(m.URL, "?") || u.Path == "" || strings.HasSuffix(u.Path, "/"))) {
+		return fmt.Errorf("%w: cannot split into parts of %d bytes: %d bytes at %s", ErrMalformedManifest, m.PartSize, size, u.Redacted())
 	}
 	return nil
 }
