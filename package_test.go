@@ -83,6 +83,8 @@ func TestPackageMatrix(t *testing.T) {
 		"no certificate": func(m *Manifest) { m.Releases[0].Artifacts[0].Attrs.CertificateSHA256 = "" },
 		"no app":         func(m *Manifest) { m.Releases[0].Artifacts[0].Attrs.ApplicationID = "" },
 		"no signer":      func(m *Manifest) { m.Releases[0].Artifacts[1].Attrs.SignerSubject = "" },
+		"no digest":      func(m *Manifest) { m.Releases[0].Artifacts[1].Attrs.CertificateSHA256 = "" },
+		"team for MSI":   func(m *Manifest) { m.Releases[0].Artifacts[1].Attrs = PackageAttrs{TeamID: "TEAM"} },
 		"no team":        func(m *Manifest) { m.Releases[0].Artifacts[1].Kind = KindPKG },
 		"no sha256":      func(m *Manifest) { m.Releases[0].Artifacts[0].SHA256 = "" },
 		"negative part":  badMirror("https://cdn.invalid/a", -1),
@@ -109,6 +111,24 @@ func TestPackageMatrix(t *testing.T) {
 	}
 	_, err := OpenManifest(mustSign(t, m, k), k.trust(), testNow)
 	must(t, err)
+}
+
+func TestPackageWithoutSigner(t *testing.T) {
+	k := newTestKey(t)
+	for _, kind := range []ArtifactKind{KindMSI, KindPKG} {
+		m := packageManifest()
+		a := &m.Releases[0].Artifacts[1]
+		a.Kind, a.Attrs = kind, PackageAttrs{}
+		opened, err := OpenManifest(mustSign(t, m, k), k.trust(), testNow)
+		must(t, err)
+		if got := opened.Manifest.Releases[0].Artifacts[1]; got.Attrs.NamesSigner() || got.SHA256 != a.SHA256 {
+			t.Errorf("%s: %+v", kind, got)
+		}
+		a.SHA256, a.SHA512 = "", ""
+		if _, err = SignManifest(m, k.priv); !errors.Is(err, ErrMalformedManifest) {
+			t.Errorf("%s without a digest: %v", kind, err)
+		}
+	}
 }
 
 type mirrorTransport func(*http.Request) (*http.Response, error)

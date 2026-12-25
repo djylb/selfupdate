@@ -41,7 +41,9 @@ func validPackageName(k ArtifactKind) bool {
 }
 
 // PackageAttrs describes the expected platform identity. The caller must
-// verify it using the platform's package and code signing APIs.
+// verify it using the platform's package and code signing APIs. An MSI or PKG
+// without a signer rests on the size and digest in the signed manifest alone,
+// see [PackageAttrs.NamesSigner].
 type PackageAttrs struct {
 	ApplicationID     string `json:"application_id,omitempty"`
 	CertificateSHA256 string `json:"certificate_sha256,omitempty"`
@@ -50,6 +52,12 @@ type PackageAttrs struct {
 	TeamID            string `json:"team_id,omitempty"`
 	VersionCode       int64  `json:"version_code,omitempty"`
 	MinSDK            int    `json:"min_sdk,omitempty"`
+}
+
+// NamesSigner reports whether the manifest names a platform signer. Then the
+// caller must verify it and never settle for the digest.
+func (p PackageAttrs) NamesSigner() bool {
+	return p.SignerSubject != "" || p.CertificateSHA256 != "" || p.TeamID != ""
 }
 
 // DecodePackageAttrs reads a strict package identity for publication.
@@ -76,11 +84,11 @@ func (p PackageAttrs) validate(k ArtifactKind) error {
 			return fmt.Errorf("%w: missing application ID, version code or certificate digest", ErrMalformedManifest)
 		}
 	case KindMSI:
-		if strings.TrimSpace(p.SignerSubject) == "" || p.CertificateSHA256 == "" {
+		if p.NamesSigner() && (strings.TrimSpace(p.SignerSubject) == "" || p.CertificateSHA256 == "") {
 			return fmt.Errorf("%w: missing signer subject or certificate digest", ErrMalformedManifest)
 		}
 	case KindPKG:
-		if strings.TrimSpace(p.TeamID) == "" {
+		if p.NamesSigner() && strings.TrimSpace(p.TeamID) == "" {
 			return fmt.Errorf("%w: missing team ID", ErrMalformedManifest)
 		}
 	default:

@@ -291,9 +291,11 @@ SHA-256 values before signing.
   cache is temporary. Without `unpacked`, the method returns the original
   download unchanged. `Resolution.Download` always returns the transfer bytes.
 - For APK supply the application ID, positive version code and certificate
-  SHA-256. For MSI supply `signer_subject` and `certificate_sha256`.
-  For PKG supply `team_id`. Digests use lowercase hex. The caller checks
-  the actual platform signature, installed identity and version policy
+  SHA-256. An MSI or PKG may name its signer: `signer_subject` together with
+  `certificate_sha256`, or `team_id`. Without one the size and digest in the
+  signed manifest decide alone. If `PackageAttrs.NamesSigner` reports one, the
+  caller must verify it and never fall back to the digest. Digests use
+  lowercase hex. The caller checks the actual platform signature, installed identity and version policy
   before installation. `DownloadPackage` returns the signed expectations
   and verifies the file bytes. It never runs an installer.
 - `min_peer_version` is a semantic version for caller policy. Channels
