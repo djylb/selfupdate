@@ -250,7 +250,7 @@ type mirrorSource struct {
 func (*mirrorSource) Fetch(context.Context) ([]byte, error) { return nil, errors.ErrUnsupported }
 
 // ArtifactURLs lists no URL for a split artifact: none returns the whole file.
-func (s *mirrorSource) ArtifactURLs(Artifact) []string {
+func (s *mirrorSource) ArtifactURLs(_ Artifact) []string {
 	if s.mirror.PartSize > 0 {
 		return nil
 	}

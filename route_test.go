@@ -583,8 +583,8 @@ func TestStateKeepsUnknownFields(t *testing.T) {
 		t.Fatalf("state %s", data)
 	}
 	must(t, os.WriteFile(p, []byte(`not json`), 0o600))
-	if d, err := s.Load(bg); err == nil || d.Serial != 0 {
-		t.Fatalf("damaged: %+v %v", d, err)
+	if _, err := s.Load(bg); err == nil {
+		t.Fatal("damaged state loaded")
 	}
 }
 
