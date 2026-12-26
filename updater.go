@@ -160,6 +160,9 @@ type Updater struct {
 	// code; attrs and capabilities only choose among them.
 	FilesFor func(c *Candidate) ([]File, error)
 	// Actions registers ways to install artifacts besides replacing files.
+	// One action runs at a time per journal. The handoff is recorded before
+	// it starts, so an installer that ends the program is not started twice.
+	// After ActionDone the update waits for a restart like a replaced file.
 	Actions map[string]ActionFunc
 	// Facts holds the facts of this installation; see [Query].
 	Facts map[string][]string
@@ -235,6 +238,8 @@ type Updater struct {
 	// recovering by hand.
 	InsecureAcceptStale bool
 	// SequentialSources stops after the first current, verified manifest.
+	// Fewer servers learn of the check, but a newer manifest at a later
+	// source can be missed.
 	SequentialSources bool
 }
 

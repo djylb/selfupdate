@@ -33,6 +33,20 @@
 // is an error, so a pass covers the whole manifest. verify -out writes the
 // verified manifest to a file that sign accepts, to renew it. Every output file is
 // replaced atomically.
+//
+// A release is published in four steps:
+//
+//	selfupdate artifact -name app -os linux -arch amd64 -member app -into manifest.json -version 1.5.0 dist/app_1.5.0_linux_amd64.tar.gz
+//	selfupdate lint -in manifest.json -previous last.json
+//	selfupdate sign -key release.key -expires 720h -in manifest.json -out dist/manifest.json
+//	selfupdate verify -pub ed25519:... -in dist/manifest.json -dist dist
+//
+// manifest.json starts as {"format": 1, "product": "app", "baseline": [],
+// "releases": []}. For rotate, rotation.json holds "product", "generation"
+// and "release_key", the new public key; run it offline with the recovery
+// key. After a rotation add -generation to verify.
+// For a package, artifact takes its type with -package and its identity as
+// a JSON object with -attrs, see selfupdate.PackageAttrs.
 package main
 
 import (

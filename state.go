@@ -170,6 +170,12 @@ type fileState struct{ journal Journal }
 
 // FileState keeps the state in a file. A damaged file fails closed so a revoked
 // release key cannot regain authority.
+//
+// Protect the file and keep a copy of it: it holds the highest serial and a
+// key rotation. Without it the updater starts again from the compiled trust
+// and MinSerial, and a revoked key would count again. A damaged one gives
+// ErrCorruptState: restore a good copy, or call ResetCorruptState after
+// somebody confirmed it.
 func FileState(path string) State { return fileState{journal: Journal{Path: path}} }
 
 func (s fileState) read() (StateData, error) {

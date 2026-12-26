@@ -19,10 +19,12 @@ import (
 var (
 	ErrMalformedManifest   = errors.New("selfupdate: malformed manifest")
 	ErrUnsupportedManifest = errors.New("selfupdate: manifest needs capabilities this client lacks")
-	ErrNewerGeneration     = errors.New("selfupdate: newer key generation requires recovery statement")
-	ErrExpiredManifest     = errors.New("selfupdate: manifest expired")
-	ErrNoExpiry            = errors.New("selfupdate: manifest has no expiry")
-	ErrDigestMismatch      = errors.New("selfupdate: digest mismatch")
+	// ErrNewerGeneration asks for the rotation statement: pass it to Rotate
+	// and check again.
+	ErrNewerGeneration = errors.New("selfupdate: newer key generation requires recovery statement")
+	ErrExpiredManifest = errors.New("selfupdate: manifest expired")
+	ErrNoExpiry        = errors.New("selfupdate: manifest has no expiry")
+	ErrDigestMismatch  = errors.New("selfupdate: digest mismatch")
 )
 
 // ManifestFormat is the format used by [SignManifest] and [OpenManifest].

@@ -1,3 +1,4 @@
+//nolint:wrapcheck // Plain errors keep the examples short.
 package selfupdate_test
 
 import (
@@ -14,67 +15,83 @@ import (
 // The release key's public half, compiled into the program.
 const releaseKey = "ed25519:11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
 
-// Example shows the life cycle of a program that updates itself.
-func Example() { //nolint:testableexamples // it needs a network and a restart, so it is compiled but never run
-	ctx := context.Background()
-	// First thing on every start: finish or undo an earlier update.
-	j, err := selfupdate.ExecutableJournal()
+func newUpdater() (*selfupdate.Updater, error) {
+	pub, err := selfupdate.ParsePublicKey(releaseKey) // compiled into the program
 	if err != nil {
-		log.Fatal(err)
+		return nil, err
 	}
-	out, err := j.Startup(ctx, 1)
-	if err != nil {
-		log.Fatal(err)
-	}
-	pub, err := selfupdate.ParsePublicKey(releaseKey)
-	if err != nil {
-		log.Fatal(err)
-	}
-	u := &selfupdate.Updater{
+	return &selfupdate.Updater{
 		Sources: []selfupdate.Source{&selfupdate.HTTPSource{URL: "https://updates.example.com/app/manifest.json"}},
 		Trust:   selfupdate.Trust{Keys: []selfupdate.TrustedKey{{Public: pub}}},
 		Product: "app",
 		Current: "1.4.2",
-	}
-	switch out.Status {
-	case selfupdate.StatusPending:
-		// Running the new version for the first time: check health, then
-		// confirm. Exiting without Commit rolls back on the next start.
-		if err = j.Commit(ctx); err != nil {
-			log.Print(err)
-		}
-	case selfupdate.StatusRolledBack:
-		// The old files are back: remember the failure, so the next checks
-		// wait before trying again, and run the old code.
-		if err = u.RecordOutcome(ctx, out); err != nil {
-			log.Print(err)
-		}
-		restart()
-	case selfupdate.StatusIdle, selfupdate.StatusInProgress, selfupdate.StatusCleanup:
-	}
-
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-	plan, err := u.Update(ctx, selfupdate.Operation{})
-	cancel()
-	switch {
-	case errors.Is(err, selfupdate.ErrPendingRestart):
-		return
-	case err != nil:
-		log.Print(err)
-		return
-	case plan.Candidate == nil:
-		return // up to date or held back: plan.Route says why
-	}
-	log.Printf("installed %s, restarting", plan.Candidate.Version)
-	restart()
+	}, nil
 }
 
-// restart runs the program again on the code now on disk.
-func restart() {
-	if err := selfupdate.Relaunch("", nil); err != nil {
-		log.Fatal(err)
+// started comes first on every start: it finishes or undoes an earlier update.
+// It reports whether the program has to restart.
+func started(ctx context.Context, u *selfupdate.Updater) (bool, error) {
+	j, err := selfupdate.ExecutableJournal()
+	if err != nil {
+		return false, err
 	}
-	os.Exit(0) // Windows: the new process has started
+	out, err := j.Startup(ctx, 1)
+	if err != nil {
+		return false, err
+	}
+	if out.Status == selfupdate.StatusPending {
+		// The new version runs for the first time. Check its health here.
+		// Without Commit, the next start brings the old version back.
+		return false, j.Commit(ctx)
+	}
+	if out.Status == selfupdate.StatusRolledBack {
+		// The old files are back, this process still runs the new code.
+		return true, u.RecordOutcome(ctx, out)
+	}
+	return false, nil
+}
+
+// update installs the newest version that may be installed. It reports whether
+// there was one, which runs after a restart.
+func update(ctx context.Context, u *selfupdate.Updater) (bool, error) {
+	plan, err := u.Update(ctx, selfupdate.Operation{})
+	if err != nil || plan.Candidate == nil {
+		return false, err // without a candidate plan.Route says why
+	}
+	return true, nil
+}
+
+func restart() error {
+	err := selfupdate.Relaunch("", nil)
+	if err == nil {
+		os.Exit(0) // Windows only: the new process has started
+	}
+	return err
+}
+
+// Example shows the life cycle of a program that updates itself.
+func Example() { //nolint:testableexamples // it needs a network and a restart, so it is compiled but never run
+	ctx := context.Background()
+	u, err := newUpdater()
+	if err != nil {
+		log.Panic(err)
+	}
+	again, err := started(ctx, u)
+	if err != nil {
+		log.Print(err)
+	}
+	if again {
+		log.Panic(restart())
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	again, err = update(ctx, u)
+	if err != nil && !errors.Is(err, selfupdate.ErrPendingRestart) {
+		log.Print(err)
+	}
+	if again {
+		log.Panic(restart())
+	}
 }
 
 // ExampleSignManifest shows how a publisher produces a manifest.

@@ -27,8 +27,9 @@ func (q *Query) platform() Platform {
 
 // ResolverConfig supplies the ordered sources and policy for a Resolver.
 type ResolverConfig struct {
-	// State persists the highest serial and recovery across restarts.
-	// Nil remembers serials in memory for this resolver and disables Rotate.
+	// State persists the highest serial and recovery across restarts. Nil
+	// remembers serials in memory for this resolver and disables Rotate. Use
+	// a file of its own for each product.
 	State State
 	// MirrorClient fetches artifacts from the mirrors a signed manifest
 	// lists. Nil leaves the mirrors out.
@@ -42,12 +43,22 @@ type ResolverConfig struct {
 	// Zero means two seconds. A negative duration waits for all sources.
 	SourceGrace time.Duration
 	// SequentialSources queries in order and stops at the first verified,
-	// current manifest, even if it requires a newer client.
+	// current manifest, even if it requires a newer client. This tells fewer
+	// servers about the check, but can miss a newer manifest at a later
+	// source.
 	SequentialSources bool
 }
 
 // Resolver verifies signed manifests and resolves their artifacts. A Resolver
 // can be used concurrently when its sources and clock support concurrent use.
+//
+// It asks all sources at once and takes the valid manifest with the highest
+// serial; between equal ones the first source wins, and two different
+// manifests with one serial are an ErrStaleManifest. The artifact comes from
+// the winning source, then the others in order, then the mirrors; a partial
+// download goes on at the next one. The serial is kept even if the manifest
+// offers nothing. A manifest that needs a newer client gives
+// ErrClientTooOld, and an older one is not taken instead.
 type Resolver struct {
 	config              ResolverConfig
 	state               State

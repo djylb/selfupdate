@@ -21,13 +21,16 @@ type ArtifactKind string
 // Common artifact kinds.
 const (
 	KindArchive ArtifactKind = "archive"
-	KindImage   ArtifactKind = "image"
-	KindFile    ArtifactKind = "file"
-	KindMSI     ArtifactKind = "msi"
-	KindPKG     ArtifactKind = "pkg"
-	KindDEB     ArtifactKind = "deb"
-	KindRPM     ArtifactKind = "rpm"
-	KindAPK     ArtifactKind = "apk"
+	// KindImage is a container image. In the JSON of a manifest it is
+	// written as "kind": 2, without a format; its artifact is resolved to a
+	// digest reference.
+	KindImage ArtifactKind = "image"
+	KindFile  ArtifactKind = "file"
+	KindMSI   ArtifactKind = "msi"
+	KindPKG   ArtifactKind = "pkg"
+	KindDEB   ArtifactKind = "deb"
+	KindRPM   ArtifactKind = "rpm"
+	KindAPK   ArtifactKind = "apk"
 )
 
 const packageCapability = "selfupdate:package"
@@ -44,6 +47,10 @@ func validPackageName(k ArtifactKind) bool {
 // verify it using the platform's package and code signing APIs. An MSI or PKG
 // without a signer rests on the size and digest in the signed manifest alone,
 // see [PackageAttrs.NamesSigner].
+//
+// An APK needs ApplicationID, a positive VersionCode and CertificateSHA256.
+// An MSI may name its signer with SignerSubject and CertificateSHA256, a PKG
+// with TeamID. Digests are lowercase hex.
 type PackageAttrs struct {
 	ApplicationID     string `json:"application_id,omitempty"`
 	CertificateSHA256 string `json:"certificate_sha256,omitempty"`
@@ -100,7 +107,8 @@ func (p PackageAttrs) validate(k ArtifactKind) error {
 // manifest, so that clients need no rule to build it and publishers can add
 // and change locations without updating clients.
 type Mirror struct {
-	// URL is the absolute http or https URL of the file.
+	// URL is the absolute http or https URL of the file. It has no
+	// credentials and no fragment.
 	URL string `json:"url"`
 	// PartSize splits the file for a host that limits the size of one file: the
 	// mirror holds consecutive pieces of PartSize bytes, the last one possibly

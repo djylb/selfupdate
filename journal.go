@@ -162,6 +162,18 @@ type ReplaceOptions struct {
 // Operations on one journal are serialized by a file lock. Lock files exist
 // only while held; Startup removes those a crashed process left behind. A method's context bounds the wait for
 // the lock; a swap that has started is never abandoned halfway.
+//
+// If the new version cannot even reach Startup, nothing rolls it back by
+// itself: let a supervisor or a pre-start hook call Startup, or Rollback, on
+// JournalFor the program. A journal damaged from outside is
+// ErrCorruptJournal: restore the files from their *.selfupdate-old backups
+// by hand and delete it. The backup is a hard link where the filesystem has
+// them, else a copy, which needs the space.
+//
+// On Windows a running executable can be renamed but not overwritten; its
+// old file is deleted at a later start. Other open files cannot be renamed,
+// so close data files, and all files of a directory, before replacing them.
+// New files take the access list of the directory there.
 type Journal struct {
 	// Clock supplies retry deadlines and timers. Nil uses the system clock.
 	Clock timeshim.Clock
@@ -175,6 +187,12 @@ type Journal struct {
 	// A Glob fallback must return all matching entries or an error; the
 	// standard fs.Glob, which suppresses I/O errors, is not sufficient for
 	// a custom filesystem backed by fallible storage.
+	//
+	// A method Link(from, to string) error saves the old files as hard links
+	// instead of copies. Replacing a file needs an atomic Replace and staged
+	// files with Sync, replacing a directory MkdirAll and a readable staged
+	// tree, and an entry with other permissions Chmod. Where the system has
+	// no file locks, FS has to supply an exclusive one.
 	FS rt.FS
 	// Path is the journal file.
 	Path string

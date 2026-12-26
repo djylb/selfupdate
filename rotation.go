@@ -38,6 +38,15 @@ func (k *KeyRotation) public() (ed25519.PublicKey, error) {
 
 // SignRotation signs a recovery statement with the offline key. It fills
 // RecoveryID from the signer. ReleaseKey uses FormatPublicKey.
+//
+// Create the new release key first, sign the statement offline with a short
+// expiry, and deliver it to Resolver.Rotate or Updater.Rotate over a channel
+// of its own: a client that does not know the new key cannot read the
+// generation of a manifest signed with it. The old key loses its authority
+// on every client that accepted the statement, and the serial starts again,
+// so publish with the new generation and a serial from one. Put the new key
+// and generation into the next build. Clients that have not received the
+// statement still trust the old key.
 func SignRotation(k KeyRotation, cold ed25519.PrivateKey) ([]byte, error) {
 	if len(cold) != ed25519.PrivateKeySize {
 		return nil, ErrInvalidKey

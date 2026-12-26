@@ -58,6 +58,8 @@ type Trust struct {
 	// key in Keys and keep the distinct recovery private key offline.
 	RecoveryKey ed25519.PublicKey
 	// Generation pins the initial manifest generation. Zero is the original.
+	// A build that changes RecoveryKey must set it above every generation
+	// ever issued.
 	Generation uint64
 	// Keys lists the trusted public keys.
 	Keys []TrustedKey

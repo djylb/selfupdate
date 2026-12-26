@@ -54,7 +54,9 @@ type Fact struct {
 // In or Range. A condition with no known operator makes its rule unknown, which
 // is how new operators stay safe for old clients.
 type Condition struct {
-	// Fact names the fact.
+	// Fact names the fact. Built in are os, arch, name, to.label (labels of
+	// the target) and edge.crosses (major, minor, patch or none); others
+	// are declared in Manifest.Facts.
 	Fact string `json:"fact"`
 	// Range tests values as versions; see [ParseVersionSet].
 	Range string `json:"range,omitempty"`
@@ -211,6 +213,12 @@ type Offer struct {
 }
 
 // Route is the result of [Resolve].
+//
+// The rules of later steps are not known for certain, since a later version
+// may bring facts and capabilities of its own. The route heads for Horizon
+// and prefers certain steps among ways that reach as high. At a fork it can
+// end below what the other way would have reached: compare Goal and Horizon,
+// or close the fork with a rule.
 type Route struct {
 	// Next is the release to install now, nil if none.
 	Next *Release
@@ -243,6 +251,9 @@ type Route struct {
 // LibraryCapabilities returns the capabilities of this package: the formats,
 // digests and actions it handles. A release's Provides is its complete set,
 // so a build exports these together with its own.
+//
+// The format, digests and action of an artifact count as the capabilities
+// "format:<x>", "digest:<x>" and "action:<kind>".
 func LibraryCapabilities() []string {
 	return []string{
 		packageCapability, "action:" + actionReplace, "digest:sha256", "digest:sha512",
