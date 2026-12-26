@@ -34,62 +34,65 @@ Requires Go 1.26. Apart from the standard library it needs two small helper pack
 ## In your program
 
 ```go
-func newUpdater() (*selfupdate.Updater, error) {
+func main() {
+	// First on every start: finish or undo an earlier update.
+	ctx := context.Background()
+	j, err := selfupdate.ExecutableJournal()
+	if err != nil {
+		log.Fatal(err)
+	}
+	out, err := j.Startup(ctx, 1)
+	if err != nil {
+		log.Fatal(err)
+	}
 	pub, err := selfupdate.ParsePublicKey(releaseKey) // compiled into the program
 	if err != nil {
-		return nil, err
+		log.Fatal(err)
 	}
-	return &selfupdate.Updater{
+	u := &selfupdate.Updater{
 		Sources: []selfupdate.Source{&selfupdate.HTTPSource{URL: "https://updates.example.com/app/manifest.json"}},
 		Trust:   selfupdate.Trust{Keys: []selfupdate.TrustedKey{{Public: pub}}},
 		Product: "app",
 		Current: "1.4.2",
-	}, nil
-}
-
-// started comes first on every start: it finishes or undoes an earlier update.
-// It reports whether the program has to restart.
-func started(ctx context.Context, u *selfupdate.Updater) (bool, error) {
-	j, err := selfupdate.ExecutableJournal()
-	if err != nil {
-		return false, err
-	}
-	out, err := j.Startup(ctx, 1)
-	if err != nil {
-		return false, err
 	}
 	if out.Status == selfupdate.StatusPending {
 		// The new version runs for the first time. Check its health here.
 		// Without Commit, the next start brings the old version back.
-		return false, j.Commit(ctx)
+		if err = j.Commit(ctx); err != nil {
+			log.Print(err)
+		}
 	}
 	if out.Status == selfupdate.StatusRolledBack {
 		// The old files are back, this process still runs the new code.
-		return true, u.RecordOutcome(ctx, out)
+		if err = u.RecordOutcome(ctx, out); err != nil {
+			log.Print(err)
+		}
+		restart()
 	}
-	return false, nil
-}
 
-// update installs the newest version that may be installed. It reports whether
-// there was one, which runs after a restart.
-func update(ctx context.Context, u *selfupdate.Updater) (bool, error) {
+	// Later, from a timer or a command: install the newest version allowed.
 	plan, err := u.Update(ctx, selfupdate.Operation{})
-	if err != nil || plan.Candidate == nil {
-		return false, err // without a candidate plan.Route says why
+	if err != nil {
+		log.Print(err)
+		return
 	}
-	return true, nil
+	if plan.Candidate == nil {
+		return // up to date or held back: plan.Route says why
+	}
+	log.Printf("installed %s, restarting", plan.Candidate.Version)
+	restart()
 }
 
-func restart() error {
-	err := selfupdate.Relaunch("", nil)
-	if err == nil {
-		os.Exit(0) // Windows only: the new process has started
+// restart runs the program again on the code now on disk.
+func restart() {
+	if err := selfupdate.Relaunch("", nil); err != nil {
+		log.Fatal(err)
 	}
-	return err
+	os.Exit(0) // Windows only: the new process has started
 }
 ```
 
-Call `started` before any real work, and `update` from a timer or a command. If one returns true, call `restart`.
+Call `Startup` before any real work. While an update waits for its restart, `Update` returns `ErrPendingRestart`.
 
 `Check` only looks, and `Apply` installs what it found. Set `Files` to replace more than the executable, such as plugins or a whole directory.
 
