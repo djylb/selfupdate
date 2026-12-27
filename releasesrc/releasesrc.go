@@ -143,6 +143,11 @@ type Config struct {
 	// override) is an error: set TrustClient. A Client without a transport
 	// yields the standard system certificate roots and default dialer.
 	TrustClient *http.Client
+	// PlainChecksum lets a [Direct] source read its checksum file over http
+	// when Templates.SHA256 is an http URL, with Client. Such a checksum only
+	// detects damage. Without it an http checksum URL is refused. Manifests
+	// and release metadata always need HTTPS.
+	PlainChecksum bool
 	// OnArtifactURL may replace each candidate URL in Open and Pull.
 	// Return the original URL to keep it, or an error to reject that
 	// candidate. Metadata and checksum URLs are independent of the hook.
@@ -168,6 +173,7 @@ type Source struct {
 	file, sum             string // Direct
 	mirrors               []string
 	metaLimit, checkLimit int64
+	plain                 bool // http checksums of a Direct source
 }
 
 // Release returns a source for the repository repo, written owner/name.
@@ -255,6 +261,7 @@ func newSource(c Config) (*Source, error) {
 		manifest:    cmp.Or(c.Manifest, defaultManifest),
 		metaLimit:   cmp.Or(c.MetadataLimit, defaultMetadataLimit),
 		checkLimit:  cmp.Or(c.ChecksumLimit, defaultChecksumLimit),
+		plain:       c.PlainChecksum,
 	}, nil
 }
 
@@ -388,7 +395,11 @@ func (s *Source) http(u string) *selfupdate.HTTPSource {
 
 // get reads trusted metadata, at most limit bytes.
 func (s *Source) get(ctx context.Context, u string, limit int64) ([]byte, error) {
-	src := selfupdate.HTTPSource{Client: s.trustClient, URL: u, MaxSize: limit}
+	return fetch(ctx, s.trustClient, u, limit)
+}
+
+func fetch(ctx context.Context, client *http.Client, u string, limit int64) ([]byte, error) {
+	src := selfupdate.HTTPSource{Client: client, URL: u, MaxSize: limit}
 	b, err := src.Fetch(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("releasesrc: %s: %w", u, err)
@@ -444,7 +455,11 @@ func (s *Source) release(ctx context.Context) (*release, error) {
 
 // checksum reads the checksum file at u.
 func (s *Source) checksum(ctx context.Context, u string) (string, error) {
-	b, err := s.get(ctx, u, s.checkLimit)
+	client := s.trustClient
+	if s.plain && s.sum != "" && strings.HasPrefix(strings.ToLower(u), "http://") {
+		client = s.client
+	}
+	b, err := fetch(ctx, client, u, s.checkLimit)
 	if err != nil {
 		return "", err
 	}

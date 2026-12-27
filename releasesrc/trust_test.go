@@ -2,9 +2,11 @@ package releasesrc
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -45,6 +47,31 @@ func TestTrustClientRejectsPlainHTTP(t *testing.T) {
 	}
 	if _, err := s.Fetch(t.Context()); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("plain HTTP manifest: %v", err)
+	}
+}
+
+func TestPlainChecksum(t *testing.T) {
+	const content = "data"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, ".sum") {
+			_, _ = fmt.Fprintf(w, "%x", sha256.Sum256([]byte(content)))
+			return
+		}
+		_, _ = io.WriteString(w, content)
+	}))
+	defer server.Close()
+	for _, plain := range []bool{false, true} {
+		s, err := Direct(Templates{File: server.URL + "/{file}", SHA256: server.URL + "/{file}.sum"}, Config{Client: server.Client(), PlainChecksum: plain})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, _ := asset(fileName)
+		if r := s.Pull(t.Context(), []Asset{a})[0]; (r.Err == nil) != plain {
+			t.Fatalf("plain %v: %v", plain, r.Err)
+		}
+		if _, err = s.Fetch(t.Context()); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("manifest, plain %v: %v", plain, err)
+		}
 	}
 }
 
