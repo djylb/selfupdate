@@ -75,6 +75,21 @@ func TestPlainChecksum(t *testing.T) {
 	}
 }
 
+func TestFixedURL(t *testing.T) {
+	const content = "data"
+	const at = "https://files.test/data.bin?v=1"
+	client := scripted(t, reply{"/data.sum", digest(content), 200}, reply{"/data.bin?v=1", content, 200})
+	s, err := Direct(Templates{File: at, SHA256: "https://files.test/data.sum"}, Config{Client: client, TrustClient: &http.Client{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.trustClient = client // Script the checksum without a live TLS endpoint.
+	a, b := asset(fileName)
+	if r := s.Pull(t.Context(), []Asset{a})[0]; r.Err != nil || r.URL != at || string(b.Bytes()) != content {
+		t.Fatalf("%+v", r)
+	}
+}
+
 func TestTrustClientSeparatesMirrorChecksumAndMetadata(t *testing.T) {
 	switch runtime.GOOS {
 	case "js", "wasip1", "plan9":

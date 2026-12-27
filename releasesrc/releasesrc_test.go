@@ -252,10 +252,6 @@ func TestInvalidConfig(t *testing.T) {
 			_, err := Release(testRepo, Endpoints{Mirrors: []string{"ftp://m.test/{file}"}}, ok)
 			return err
 		}(),
-		"direct no file": func() error {
-			_, err := Direct(Templates{File: "https://files.test", SHA256: "https://files.test/{file}"}, ok)
-			return err
-		}(),
 		"direct no sum": func() error {
 			_, err := Direct(Templates{File: "https://files.test/{file}"}, ok)
 			return err

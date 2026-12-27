@@ -104,7 +104,8 @@ type Endpoints struct {
 }
 
 // Templates are the URL templates of a [Direct] source. In both, {file}
-// stands for the escaped file name.
+// stands for the escaped file name; a template without it is a fixed URL,
+// the same for every file.
 type Templates struct {
 	// File locates a file.
 	File string
@@ -230,9 +231,6 @@ func Direct(t Templates, c Config) (*Source, error) {
 		return nil, err
 	}
 	for _, raw := range []string{t.File, t.SHA256} {
-		if !strings.Contains(raw, "{file}") {
-			return nil, fmt.Errorf("%w: URL template %q without {file}", ErrInvalid, raw)
-		}
 		if err := checkURL(expand(raw, "f"), false); err != nil {
 			return nil, err
 		}
