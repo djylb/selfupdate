@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -197,6 +198,18 @@ func TestDownloadBadResume(t *testing.T) {
 	}
 }
 
+func TestDirSourceCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	src := &DirSource{}
+	if _, err := src.Fetch(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("fetch: %v", err)
+	}
+	if _, _, err := src.Open(ctx, Artifact{}, 0); !errors.Is(err, context.Canceled) {
+		t.Fatalf("open: %v", err)
+	}
+}
+
 func TestDirSource(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "media")
@@ -205,9 +218,16 @@ func TestDirSource(t *testing.T) {
 	must(t, os.WriteFile(filepath.Join(dir, "bin", "app"), data, 0o644))
 	must(t, os.WriteFile(filepath.Join(dir, "manifest.json"), []byte("signed"), 0o644))
 	must(t, os.WriteFile(filepath.Join(root, "secret"), data, 0o644))
-	src := &DirSource{Dir: dir}
+	src := &DirSource{Dir: dir, MaxSize: math.MaxInt64}
 	if m, err := src.Fetch(t.Context()); err != nil || string(m) != "signed" {
 		t.Fatalf("fetch: %q %v", m, err)
+	}
+	a := artifactFor("app", "bin/app", FormatRaw, data)
+	a.Size = UnknownSize
+	var buf Buffer
+	opts := DownloadOptions{DigestOnly: true, MaxSize: math.MaxInt64}
+	if err := DownloadTo(t.Context(), src, a, &buf, opts); err != nil || !bytes.Equal(buf.Bytes(), data) {
+		t.Fatalf("maximum limit: %q %v", buf.Bytes(), err)
 	}
 	dst := filepath.Join(t.TempDir(), "app")
 	must(t, os.WriteFile(dst, data[:4], 0o600))

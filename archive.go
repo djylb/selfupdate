@@ -511,7 +511,7 @@ func (j Journal) writeLimited(p string, mode fs.FileMode, r io.Reader, limit int
 			_ = j.filesystem().Remove(p)
 		}
 	}()
-	n, err := io.Copy(f, io.LimitReader(r, limit+1))
+	n, err := io.Copy(f, io.LimitReader(r, probeSize(limit)))
 	if err != nil {
 		return err
 	}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -75,11 +76,17 @@ func (s *HTTPSource) Fetch(ctx context.Context) ([]byte, error) {
 	if resp.ContentLength > limit {
 		return nil, fmt.Errorf("%w: response of %d bytes, limit %d", ErrTooLarge, resp.ContentLength, limit)
 	}
-	return readLimited(resp.Body, limit)
+	return readLimited(ctx, resp.Body, limit)
 }
 
-func readLimited(r io.Reader, limit int64) ([]byte, error) {
-	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+// probeSize allows one extra byte to detect oversized input without
+// overflowing when the caller already uses the largest possible limit.
+func probeSize(limit int64) int64 {
+	return min(limit, math.MaxInt64-1) + 1
+}
+
+func readLimited(ctx context.Context, r io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(downloadInput(ctx, r, probeSize(limit)))
 	if err != nil {
 		return nil, err
 	}
@@ -182,7 +189,10 @@ type DirSource struct {
 }
 
 // Fetch implements [Source].
-func (s *DirSource) Fetch(context.Context) ([]byte, error) {
+func (s *DirSource) Fetch(ctx context.Context) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	name := s.Manifest
 	if name == "" {
 		name = "manifest.json"
@@ -196,11 +206,14 @@ func (s *DirSource) Fetch(context.Context) ([]byte, error) {
 	if limit <= 0 {
 		limit = 1 << 20
 	}
-	return readLimited(f, limit)
+	return readLimited(ctx, f, limit)
 }
 
 // Open implements [Source].
-func (s *DirSource) Open(_ context.Context, a Artifact, offset int64) (io.ReadCloser, int64, error) {
+func (s *DirSource) Open(ctx context.Context, a Artifact, offset int64) (io.ReadCloser, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
 	u, err := url.Parse(a.URL)
 	if err != nil || u.Scheme != "" || u.Host != "" || u.RawQuery != "" || u.Fragment != "" {
 		return nil, 0, fmt.Errorf("%w: artifact url %q is not a relative path", ErrMalformedManifest, a.URL)

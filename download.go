@@ -144,6 +144,9 @@ func Download(ctx context.Context, src Source, a Artifact, dst string, o Downloa
 	if _, err = o.limit(&a); err != nil {
 		return nil, err
 	}
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
 	f, err := os.OpenFile(dst, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return nil, err
@@ -188,7 +191,7 @@ func DownloadTo(ctx context.Context, src Source, a Artifact, dst Dest, o Downloa
 		return err
 	}
 	h := newHasher(a)
-	have, err := io.Copy(h, downloadInput(ctx, dst, limit+1))
+	have, err := io.Copy(h, downloadInput(ctx, dst, probeSize(limit)))
 	if err != nil {
 		return err
 	}
@@ -244,7 +247,7 @@ func fetch(ctx context.Context, src Source, a Artifact, f Dest, h *hasher, have,
 		return 0, err
 	}
 	w := &progressWriter{w: io.MultiWriter(f, h), done: start, total: a.Size, fn: progress}
-	n, err := io.Copy(w, downloadInput(ctx, r, limit-start+1))
+	n, err := io.Copy(w, downloadInput(ctx, r, probeSize(limit-start)))
 	if err != nil {
 		return 0, err
 	}

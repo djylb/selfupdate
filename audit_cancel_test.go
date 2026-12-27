@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -39,6 +41,13 @@ func TestAuditDownloadCanceledBeforeCachedRead(t *testing.T) {
 	must(t, err)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
+	path := filepath.Join(t.TempDir(), "download")
+	if _, err = Download(ctx, memSource{}, a, path, DownloadOptions{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled download: %v", err)
+	}
+	if _, err = os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("canceled download created a file: %v", err)
+	}
 	err = DownloadTo(ctx, memSource{}, a, &dst, DownloadOptions{})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled cached transfer = %v; want context.Canceled", err)
