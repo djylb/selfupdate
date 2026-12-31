@@ -187,11 +187,10 @@ func TestUpdaterRefusals(t *testing.T) {
 	}
 	// Only candidates from Check are applied.
 	u := e.publish(t, manifestOf("app", e.release(t, "2.0.0", "")))
-	if err := u.Apply(t.Context(), &Candidate{Version: "9.0.0"}, Operation{}); !errors.Is(err, ErrNotChecked) {
-		t.Errorf("forged candidate: %v", err)
-	}
-	if err := u.Apply(t.Context(), nil, Operation{}); !errors.Is(err, ErrNotChecked) {
-		t.Errorf("nil candidate: %v", err)
+	for name, c := range map[string]*Candidate{"forged": {Version: "9.0.0"}, "nil": nil} {
+		if err := u.Apply(t.Context(), c, Operation{}); !errors.Is(err, ErrNotChecked) {
+			t.Errorf("%s candidate: %v", name, err)
+		}
 	}
 }
 
