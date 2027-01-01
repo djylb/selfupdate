@@ -239,7 +239,7 @@ func (s *DirSource) open(name string) (*os.File, error) {
 		return nil, err
 	}
 	defer closeQuietly(root)
-	return root.Open(local)
+	return root.OpenFile(local, os.O_RDONLY|largeFile, 0)
 }
 
 // ArtifactURLs returns the absolute URL HTTPSource uses to open a.
